@@ -99,3 +99,8 @@
 :root:not([data-theme='light']) .diagram .diagram--light {
 	display: none;
 }
+
+/* Excalidraw の SVG はライト配色で書き出し、ダークテーマでは Excalidraw 本体と同じ方法で反転する */
+:root:not([data-theme='light']) .diagram__excalidraw {
+	filter: invert(93%) hue-rotate(180deg);
+}

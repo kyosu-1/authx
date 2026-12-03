@@ -1,0 +1,50 @@
+---
+/** site/src/data/specs.ts に登録された仕様を分類ごとに一覧表示する */
+import { specs, statusLabel, type SpecEntry } from '../data/specs';
+
+const groups: { key: SpecEntry['group']; label: string }[] = [
+	{ key: 'oauth', label: 'OAuth 2.0' },
+	{ key: 'oidc', label: 'OpenID Connect' },
+	{ key: 'jose', label: 'JWT / JOSE' },
+	{ key: 'webauthn', label: 'WebAuthn・FIDO2・CBOR/COSE' },
+	{ key: 'other', label: 'その他' },
+];
+const entries = Object.entries(specs as Record<string, SpecEntry>);
+---
+
+{
+	groups.map((g) => {
+		const list = entries
+			.filter(([, e]) => e.group === g.key)
+			.sort(([, a], [, b]) => a.label.localeCompare(b.label, 'en', { numeric: true }));
+		return (
+			<>
+				<h2 id={`group-${g.key}`}>{g.label}</h2>
+				<table>
+					<thead>
+						<tr>
+							<th>仕様</th>
+							<th>名称</th>
+							<th>策定</th>
+							<th>ステータス</th>
+						</tr>
+					</thead>
+					<tbody>
+						{list.map(([, e]) => (
+							<tr>
+								<td>
+									<a href={e.url} target="_blank" rel="noopener noreferrer">
+										{e.label}
+									</a>
+								</td>
+								<td>{e.title}</td>
+								<td>{e.org}</td>
+								<td>{statusLabel[e.status]}</td>
+							</tr>
+						))}
+					</tbody>
+				</table>
+			</>
+		);
+	})
+}

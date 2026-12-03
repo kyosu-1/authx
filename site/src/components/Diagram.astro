@@ -1,0 +1,23 @@
+---
+/**
+ * Excalidraw で描いたアーキテクチャ図を表示する。
+ *
+ * 1. site/diagrams/<name>.excalidraw を Excalidraw（https://excalidraw.com）で開いて編集する
+ * 2. 「Export image」→ SVG（背景なし）で site/public/diagrams/<name>.svg に保存する
+ * 3. 記事で <Diagram name="<name>" alt="..." caption="..." /> と書く
+ *
+ * ダークテーマでは、Excalidraw 本体と同じく色を反転して表示する。
+ */
+interface Props {
+	name: string;
+	alt: string;
+	caption?: string;
+}
+const { name, alt, caption } = Astro.props;
+const src = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/diagrams/${name}.svg`;
+---
+
+<figure class="diagram">
+	<img class="diagram__excalidraw" src={src} alt={alt} loading="lazy" />
+	{caption && <figcaption>{caption}</figcaption>}
+</figure>

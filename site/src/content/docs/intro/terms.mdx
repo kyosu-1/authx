@@ -1,0 +1,97 @@
+---
+title: 登場人物と用語
+description: OAuth 2.0・OpenID Connect・WebAuthn に出てくる登場人物と基本用語を、仕様の定義に沿って整理する
+sidebar:
+  order: 2
+specs: [rfc6749, oidc-core, webauthn]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../components/Spec.astro';
+
+認証・認可の仕様は、同じものを仕様ごとに別の名前で呼びます。たとえば「ログイン画面を出してトークンを発行するサーバー」は、OAuth 2.0 では **Authorization Server**、OpenID Connect では **OpenID Provider（OP）** と呼ばれます。このページでは、よく出てくる名前の対応を整理します。
+
+## 仕様ごとの登場人物の対応
+
+| このサイトでの呼び方 | OAuth 2.0 | OpenID Connect | WebAuthn |
+|---|---|---|---|
+| ユーザー | Resource Owner | End-User | User |
+| ブラウザ | User-Agent | User Agent | Client（WebAuthn Client） |
+| アプリ（連携先） | Client | Relying Party（RP） | Relying Party（RP） |
+| 認可サーバー / IdP | Authorization Server | OpenID Provider（OP） | — |
+| API | Resource Server | （UserInfo エンドポイントなど） | — |
+| 認証器 | — | — | Authenticator |
+
+登場人物の関係を図にすると、次のようになります。
+
+```mermaid
+flowchart LR
+    U([ユーザー<br/>Resource Owner / End-User])
+    B[ブラウザ<br/>User-Agent / WebAuthn Client]
+    K[認証器<br/>Authenticator]
+    C[アプリ<br/>Client / Relying Party]
+    AS[認可サーバー / IdP<br/>Authorization Server / OpenID Provider]
+    RS[API<br/>Resource Server]
+
+    U --- B
+    B ---|CTAP など| K
+    B <-->|HTTPS| C
+    B -.->|① リダイレクトでログイン・同意| AS
+    C <-->|② コードをトークンに交換| AS
+    C -->|③ アクセストークンで呼び出し| RS
+    RS -.->|トークンの検証<br/>JWKS・Introspection| AS
+```
+
+<Aside type="caution" title="「クライアント」の意味は仕様ごとに違う">
+OAuth 2.0 の **Client** は「ユーザーの代わりに API を呼ぶアプリ」です。WebAuthn の **Client**（WebAuthn Client）は「Web Authentication API の背後で動く仲介役で、通常はブラウザの中に実装されるもの」を指します。同じ単語でも指すものが違うので注意してください。
+</Aside>
+
+## OAuth 2.0 の 4 つのロール
+
+<Spec id="rfc6749" sec="1.1" /> は次の 4 つのロールを定義しています。
+
+| ロール | 説明 |
+|---|---|
+| **Resource Owner**（リソースオーナー） | 保護されたリソースへのアクセスを許可できる主体。人間の場合はエンドユーザーと呼ばれる |
+| **Resource Server**（リソースサーバー） | 保護されたリソースを持ち、アクセストークンを受け取ってリクエストに応えるサーバー（API） |
+| **Client**（クライアント） | Resource Owner の代わりに、その許可を得て保護されたリソースへリクエストするアプリケーション |
+| **Authorization Server**（認可サーバー） | Resource Owner を認証して許可を得たうえで、Client にアクセストークンを発行するサーバー |
+
+認可サーバーとリソースサーバーは、同じサーバーのこともあれば別々のこともあります。
+
+## OpenID Connect の用語
+
+<Spec id="oidc-core" sec="1.2" anchor="Terminology" /> の定義から、特に重要なものを抜き出します。
+
+| 用語 | 定義（要約） |
+|---|---|
+| **OpenID Provider（OP）** | エンドユーザーを認証し、その認証イベントとエンドユーザーについてのクレームを Relying Party に提供できる OAuth 2.0 認可サーバー |
+| **Relying Party（RP）** | OpenID Provider にエンドユーザーの認証とクレームを求める OAuth 2.0 クライアント |
+| **ID Token** | 認証イベントについてのクレームを含む JWT |
+| **Claim（クレーム）** | ある主体について主張される情報の断片 |
+| **Issuer Identifier** | 発行者を表す検証可能な識別子。`https` スキームの URL で、クエリやフラグメントを含まない |
+| **Authentication（認証）** | 主体と、提示されたアイデンティティとの結びつきについて十分な確信を得るためのプロセス |
+
+## WebAuthn の用語
+
+<Spec id="webauthn" sec="4" anchor="sctn-terminology" /> から、特に重要なものを抜き出します。
+
+| 用語 | 定義（要約） |
+|---|---|
+| **Relying Party** | Web Authentication API を使ってユーザーを登録・認証する Web アプリケーションの主体 |
+| **Authenticator（認証器）** | ハードウェアまたはソフトウェアとして存在し、ユーザーを Relying Party に登録し、のちに登録した公開鍵クレデンシャルを持っていることを示せる暗号的な主体 |
+| **RP ID** | 登録・認証を行う Relying Party を識別するドメイン文字列。クレデンシャルはこの RP ID に紐づく |
+| **Public Key Credential** | 公開鍵暗号に基づくクレデンシャル。秘密鍵は認証器の中にあり、Relying Party は公開鍵だけを保存する |
+| **Ceremony（セレモニー）** | ネットワークプロトコルの概念を、人間の操作（画面を見る、認証器に触れるなど）まで含めて拡張したもの。WebAuthn では登録（Registration）と認証（Authentication）がセレモニー |
+
+## その他の基本用語
+
+| 用語 | 意味 |
+|---|---|
+| **クレデンシャル**（Credential） | ある主体が、自分を認証させるために提示するデータ。パスワード、公開鍵クレデンシャルなど |
+| **アクセストークン** | 保護されたリソースにアクセスするための資格情報。特定のスコープと有効期間を表す（<Spec id="rfc6749" sec="1.4" />） |
+| **リフレッシュトークン** | アクセストークンを取り直すための資格情報。認可サーバーにだけ送る（<Spec id="rfc6749" sec="1.5" />） |
+| **スコープ** | アクセストークンで許可される範囲（<Spec id="rfc6749" sec="3.3" />） |
+| **JWT** | クレームを JSON で表し、署名や暗号化をして URL セーフな文字列にしたもの（<Spec id="rfc7519" sec="1" />） |

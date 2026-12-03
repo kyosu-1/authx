@@ -161,6 +161,15 @@ export const specs = {
 		group: 'other',
 	},
 	rfc6265: rfc(6265, 'HTTP State Management Mechanism (Cookies)', 'other'),
+	'rfc6265bis': {
+		label: 'RFC 6265bis (draft)',
+		title: 'Cookies: HTTP State Management Mechanism（RFC 6265 の改訂版。RFC Editor キュー中）',
+		url: 'https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/',
+		org: 'IETF',
+		status: 'draft',
+		anchorStyle: 'none',
+		group: 'other',
+	},
 	rfc9110: rfc(9110, 'HTTP Semantics', 'other'),
 } satisfies Record<string, SpecEntry>;
 

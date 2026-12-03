@@ -1,0 +1,27 @@
+---
+title: 作る側ガイドについて
+description: 認可サーバー・IdP を設計する人向けのガイド（順次追加）
+sidebar:
+  order: 1
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+このセクションでは、認可サーバーや IdP（OpenID Provider）を**作る・運用する**側の設計判断を扱います。現在準備中です。
+
+予定しているトピック:
+
+- 認可エンドポイント・トークンエンドポイントの設計（リダイレクト URI の照合、認可コードの管理、PKCE の強制）
+- クライアント登録と、クライアント認証方式の選び方
+- 署名鍵の管理とローテーション、JWKS の公開
+- アクセストークンの形式（JWT か参照型か）と失効
+- リフレッシュトークンのローテーションと再利用検知
+- ログインセッションと SSO・ログアウト
+- パスキーを使ったログインの提供
+
+それまでは、両方の立場から読めるプロトコル解説が参考になります。
+
+<CardGrid>
+	<LinkCard title="認可コードフロー + PKCE" href="../../protocols/oauth/authorization-code-pkce/" description="認可サーバーが検証すべきこと（PKCE の照合、コードの 1 回限りの使用）を含む" />
+	<LinkCard title="Security BCP（RFC 9700）と OAuth 2.1" href="../../protocols/oauth/security-bcp/" description="認可サーバーに課される要件の一覧" />
+</CardGrid>
