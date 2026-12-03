@@ -1,0 +1,39 @@
+---
+/**
+ * リポジトリ内の Go ソースから region を切り出して表示する。
+ * コードは `go test` が通っている実物なので、記事と実装がずれない。
+ *
+ *   <GoCode file="learn/oauth/pkce.go" region="challenge" />
+ */
+import { Code } from '@astrojs/starlight/components';
+import { readGoSource } from '../lib/go-source';
+
+interface Props {
+	file: string;
+	region?: string;
+	/** 表示タイトル（省略時はファイルパス） */
+	title?: string;
+	/** Expressive Code の行マーカー（例: "{3-5}"） */
+	mark?: string | number | (string | number)[];
+}
+
+const { file, region, title, mark } = Astro.props;
+const { code, startLine } = readGoSource(file, region);
+const lineCount = code.split('\n').length;
+const href = `https://github.com/kyosu-1/authx/blob/main/${file}#L${startLine}-L${startLine + lineCount - 1}`;
+---
+
+<div class="go-code">
+	<Code code={code} lang="go" title={title ?? file} mark={mark as any} />
+	<a class="go-code__src" href={href} target="_blank" rel="noopener noreferrer">GitHub で全体を見る ↗</a>
+</div>
+
+<style>
+	.go-code__src {
+		display: block;
+		margin-top: 0.25rem;
+		font-size: var(--sl-text-xs);
+		text-align: end;
+		color: var(--sl-color-gray-3);
+	}
+</style>

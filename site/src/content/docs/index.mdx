@@ -1,0 +1,42 @@
+---
+title: authx
+description: 認証認可の設計とプロトコルを、仕様の根拠と動くコードで解説するサイト
+template: splash
+hero:
+  tagline: 認証認可の設計とプロトコルを、<br/>仕様の根拠と動くコードで。
+  actions:
+    - text: はじめに
+      link: intro/about/
+      icon: right-arrow
+    - text: 認可コードフロー + PKCE を読む
+      link: protocols/oauth/authorization-code-pkce/
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## このサイトの方針
+
+<CardGrid>
+	<Card title="仕様に根拠を置く" icon="document">
+		規範的な説明には RFC や OpenID・W3C 仕様の該当節へのリンクを付けています。各ページには、仕様と突き合わせて確認した日付も表示しています。
+	</Card>
+	<Card title="動くコードで確かめる" icon="seti:go">
+		記事中の Go コードは、テストが通っているリポジトリ内のソースから直接埋め込んでいます。仕様に載っている値をテストベクタに使っています。
+	</Card>
+	<Card title="使う側から読める" icon="laptop">
+		アプリ開発者が「何をどの順に実装すればよいか」を先に書き、そのあとで仕様の詳細に降りていけるようにしています。
+	</Card>
+	<Card title="作る側にもつながる" icon="setting">
+		認可サーバーや IdP を設計する人向けのガイドも、同じプロトコル解説を土台にして追加していきます。
+	</Card>
+</CardGrid>
+
+## 読みはじめる
+
+<CardGrid>
+	<LinkCard title="OAuth 2.0 の全体像" href="protocols/oauth/overview/" description="ロール・グラント・トークンと、2026 年時点の仕様の到達点" />
+	<LinkCard title="OpenID Connect の全体像" href="protocols/oidc/overview/" description="OAuth 2.0 の上に「ログイン」を載せる仕組み" />
+	<LinkCard title="WebAuthn・パスキー・FIDO2" href="protocols/webauthn/overview/" description="パスワードの代わりに公開鍵で認証する仕組み" />
+	<LinkCard title="JWT・JWS・JWK" href="protocols/jose/jwt-jws/" description="トークンの形式と、安全な検証のしかた" />
+</CardGrid>

@@ -1,0 +1,126 @@
+---
+title: Go の Web アプリに認可コードフロー + PKCE を組み込む
+description: golang.org/x/oauth2 を使って、サーバーサイドの Go Web アプリに OAuth 2.0 の認可コードフロー + PKCE を安全に組み込む手順。ライブラリがやってくれないことに焦点を当てる。
+sidebar:
+  order: 2
+specs: [rfc6749, rfc7636, rfc9700, rfc9207, rfc6265]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+このガイドでは、サーバーサイドで動く Go の Web アプリ（confidential client）に、OAuth 2.0 の認可コードフロー + PKCE を組み込みます。ライブラリには定番の [`golang.org/x/oauth2`](https://pkg.go.dev/golang.org/x/oauth2) を使います。
+
+フローの仕組みそのものは [認可コードフロー + PKCE](../../../protocols/oauth/authorization-code-pkce/) で解説しています。このページは「何をどの順に書けばよいか」に絞ります。
+
+<Aside type="note" title="ログイン（ユーザーが誰かを知る）が目的なら">
+OAuth 2.0 は API を呼ぶ権限（アクセストークン）を得るための仕組みで、**ユーザーが誰かを確かめる仕組みではありません**。「Google でログイン」のようにユーザーを識別したい場合は OpenID Connect を使います。OpenID Connect は、このガイドのフローの上に ID トークンの検証を足したものです。
+</Aside>
+
+## 完成形
+
+<FileTree>
+- practice/oauth/webapp/
+  - webapp.go ログイン開始とコールバックのハンドラ
+  - webapp_test.go 偽の認可サーバーを使ったフロー全体のテスト
+</FileTree>
+
+コード全体は [practice/oauth/webapp](https://github.com/kyosu-1/authx/tree/main/practice/oauth/webapp) にあります。
+
+## ライブラリがやること・アプリがやること
+
+`x/oauth2` は URL の組み立て、PKCE の計算、トークンリクエストの送信と解析を引き受けてくれます。一方で、次の事項は**アプリ側の責任**として残ります。ここを間違えると、ライブラリを使っていても安全になりません。
+
+| やること | 担当 | 根拠 |
+|---|---|---|
+| 認可リクエストの URL 組み立て、`code_challenge` の計算 | ライブラリ | <Spec id="rfc7636" sec="4.2" /> |
+| トークンリクエストの送信、クライアント認証、レスポンスの解析 | ライブラリ | <Spec id="rfc6749" sec="4.1.3" /> |
+| `state`・`code_verifier` を**ログインを始めたブラウザに紐づけて**保存する | **アプリ** | <Spec id="rfc9700" sec="2.1.1" /> |
+| コールバックで `state` を検証する | **アプリ** | <Spec id="rfc9700" sec="4.7.1" /> |
+| コールバックで `iss` を検証する（認可サーバーが対応している場合） | **アプリ** | <Spec id="rfc9207" sec="2.4" /> |
+| 使い終わった `state`・`code_verifier` を確実に捨てる | **アプリ** | — |
+| トークンをブラウザに渡さず、サーバー側で保管する | **アプリ** | <Spec id="rfc9700" sec="2.2" /> |
+
+## 手順
+
+<Steps>
+
+1. ### 認可サーバーにクライアントを登録する
+
+   認可サーバーの管理画面などで、次の値を登録・取得します。
+
+   - **リダイレクト URI**: 例 `https://app.example/callback`。認可サーバーは完全一致で照合するので（<Spec id="rfc9700" sec="2.1" />）、末尾のスラッシュやポート番号まで一致させます。
+   - **クライアント ID** と **クライアントシークレット**。シークレットは環境変数やシークレットマネージャーで管理し、リポジトリに入れません。
+   - **クライアント認証方式**。ここでは `client_secret_basic` を使います。
+   - 認可サーバーの **issuer 識別子**。メタデータ（`/.well-known/oauth-authorization-server` など）で `authorization_response_iss_parameter_supported` が `true` なら、認可レスポンスに `iss` が付きます。
+
+2. ### x/oauth2 の設定を作る
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="config" />
+
+   `AuthStyle` は登録した認証方式に合わせて明示します。既定の自動判定は、失敗したときに別の方式で再送します。動作が読みにくくなるので、本番では明示をおすすめします。
+
+3. ### ログイン開始ハンドラを書く
+
+   ログインのたびに `state` と `code_verifier` を新しく作ります。これらは**サーバー側に保存**し、ブラウザには推測できないランダムな ID だけを Cookie で渡します。
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="pending" />
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="login" />
+
+   Cookie の属性はそれぞれ意味があります。
+
+   - `HttpOnly`: JavaScript から読めなくする。
+   - `Secure` と `__Host-` 接頭辞: HTTPS でしか送らず、サブドメインから上書きされないようにする（<Spec id="rfc6265" />。`__Host-` 接頭辞は改訂中の Cookie 仕様で定義され、主要ブラウザが実装済み）。
+   - `SameSite=Lax`: 認可サーバーからのリダイレクトはトップレベルの GET 遷移です。`Strict` にすると、このとき Cookie が送られずログインが失敗します。
+
+4. ### コールバックハンドラを書く
+
+   コールバックでは、**検証を全部終えてから**コードを交換します。
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="callback" />
+
+   順番が重要です。
+
+   1. 保留中のトランザクションを取り出したら、**すぐに消します**。同じコールバックの再送（リプレイ）を受け付けないためです。
+   2. `iss` を照合します。`x/oauth2` はこの検証をしません。
+   3. `state` を照合します。
+   4. `error` パラメータがあれば失敗として扱います。ユーザーが同意を拒否した場合もここに来ます。
+   5. `VerifierOption` で `code_verifier` を付けてコードを交換します。
+
+5. ### 取得したトークンを保管する
+
+   アクセストークンとリフレッシュトークンはサーバー側（セッションストアやデータベース）に保存し、ブラウザにはアプリ自身のセッション Cookie だけを返します。トークンをブラウザに渡すと、XSS（クロスサイトスクリプティング）一発で盗まれる対象が増えます。リフレッシュトークンはアクセストークンより寿命が長く影響が大きいので、データベースに保存するなら暗号化を検討します。
+
+6. ### テストで攻撃シナリオを確かめる
+
+   偽の認可サーバーを `httptest` で立てて、正常系だけでなく「コールバックの再送」「ログインしていないブラウザからのコールバック」が拒否されることを確かめます。
+
+   ```sh
+   go test ./practice/oauth/webapp/
+   ```
+
+</Steps>
+
+## チェックリスト
+
+- [ ] `state` と `code_verifier` はログインのたびに新しく生成している
+- [ ] それらはサーバー側に保存し、ブラウザには推測できない ID だけを渡している
+- [ ] コールバックで `iss`（対応時）と `state` を検証してからコードを交換している
+- [ ] 使い終わった保留中トランザクションは即座に削除している
+- [ ] 保留中トランザクションに有効期限がある（例: 10 分）
+- [ ] リダイレクト URI は登録値と完全に一致している
+- [ ] クライアントシークレットはコードやリポジトリに含めていない
+- [ ] トークンはブラウザに渡していない
+- [ ] エラーの詳細（`error_description` など）はログに残し、ユーザーには一般的なメッセージだけを見せている
+
+<Aside type="caution" title="この例を本番に持ち込む前に">
+例では、保留中のトランザクションをメモリ上の map に保存しています。複数台のサーバーで動かす場合は、Redis などの共有ストアに置き換えてください。期限切れのエントリを掃除する仕組みも必要です。
+</Aside>
+
+## 次に読む
+
+- [認可コードフロー + PKCE](../../../protocols/oauth/authorization-code-pkce/): 各手順の仕様上の根拠と、PKCE が防ぐ攻撃の詳細

@@ -1,0 +1,253 @@
+---
+title: 認可コードフロー + PKCE
+description: OAuth 2.0 でもっとも重要なフローを、1 リクエストずつ仕様の根拠と一緒に読み解く。PKCE が何を防いでいるのかを攻撃シナリオから理解する。
+sidebar:
+  order: 2
+specs: [rfc6749, rfc7636, rfc9700, rfc9207, oauth-2.1]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+**認可コードフロー**（Authorization Code Grant）は、ユーザーのブラウザを経由して認可サーバーから「認可コード」を受け取り、それをアクセストークンに交換するフローです。**PKCE**（Proof Key for Code Exchange、「ピクシー」と読む）は、その認可コードが盗まれても使えないようにする仕組みです。
+
+いまの OAuth では、この 2 つは **セットで使うのが前提** です。<Spec id="rfc9700" sec="2.1.1" /> は public client に PKCE を必須（MUST）とし、confidential client にも推奨（RECOMMENDED）しています。策定中の <Spec id="oauth-2.1" /> では、認可コードフローでの PKCE を原則必須にする方向です。
+
+<Aside type="tip" title="この記事で分かること">
+- 認可コードフローの各リクエストに何が入り、なぜそれが必要か
+- PKCE が防いでいる攻撃（認可コードの横取り・注入）の具体的な手口
+- `state`・PKCE・`iss` の役割の違い
+- 実装で間違えやすい点
+</Aside>
+
+## 登場人物
+
+| 名前 | 仕様上の呼び名 | この記事での例 |
+|---|---|---|
+| ユーザー | Resource Owner | 写真共有サービスのアカウントを持つ人 |
+| ブラウザ | User-Agent | ユーザーが使っているブラウザ |
+| クライアント | Client | 写真を印刷する Web アプリ（`client.example`） |
+| 認可サーバー | Authorization Server | 写真共有サービスのログイン・同意画面（`as.example`） |
+| リソースサーバー | Resource Server | 写真共有サービスの API |
+
+クライアントの目的は、**ユーザーのパスワードを預からずに**、写真 API を呼ぶためのアクセストークンを手に入れることです。
+
+## 全体の流れ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as ユーザー
+    participant B as ブラウザ
+    participant C as クライアント<br/>(client.example)
+    participant AS as 認可サーバー<br/>(as.example)
+
+    U->>B: 「写真を読み込む」をクリック
+    B->>C: GET /login
+    Note over C: state と code_verifier を生成し<br/>このブラウザのセッションに保存
+    C-->>B: 302 認可エンドポイントへ<br/>(state, code_challenge を付与)
+    B->>AS: GET /authorize?response_type=code&...
+    AS->>U: ログイン画面・同意画面
+    U->>AS: ログインして「許可」
+    AS-->>B: 302 redirect_uri へ<br/>(code, state, iss)
+    B->>C: GET /callback?code=...&state=...&iss=...
+    Note over C: iss と state を検証
+    C->>AS: POST /token<br/>(code, code_verifier, クライアント認証)
+    Note over AS: code_verifier から challenge を<br/>計算し直して照合
+    AS-->>C: アクセストークン（＋リフレッシュトークン）
+```
+
+ポイントは、**認可コードはブラウザを通るが、トークンはブラウザを通らない**ことです。認可コードはブラウザのアドレスバー・履歴・リファラーなど、漏れうる場所を通過します。そのため認可コードは「短命」「1 回限り」「単体では使えない」ように作られています。トークンへの交換はクライアントと認可サーバーの間の直接通信で行います。
+
+## ステップごとの解説
+
+### 1. クライアントが state と code_verifier を作る
+
+認可リクエストを送る前に、クライアントは**このログイン試行だけに使う値**を 2 つ作り、ログインを始めたブラウザのセッションに紐づけて保存します。
+
+- `code_verifier`: PKCE の秘密の値。暗号論的乱数から作る（<Spec id="rfc7636" sec="4.1" />）
+- `state`: コールバックがこのブラウザで始めたログインの続きであることを確かめる値
+
+<GoCode file="learn/oauth/pkce.go" region="verifier" />
+
+<Spec id="rfc7636" sec="4.1" /> は `code_verifier` を「43〜128 文字の unreserved 文字（`A-Z a-z 0-9 - . _ ~`）」と定め、32 オクテットの乱数を base64url エンコードした 43 文字の値を推奨しています。
+
+次に、`code_verifier` の SHA-256 ハッシュを base64url エンコードして `code_challenge` を作ります（<Spec id="rfc7636" sec="4.2" />）。
+
+<GoCode file="learn/oauth/pkce.go" region="challenge" />
+
+<Aside type="caution" title="plain は使わない">
+PKCE には `S256` のほかに `plain`（`code_challenge = code_verifier`）という方式があります。`plain` では、認可リクエストを盗み見た攻撃者がそのまま `code_verifier` を知ってしまいます。<Spec id="rfc9700" sec="2.1.1" /> は、認可リクエストから verifier が分からない方式を使うべき（SHOULD）としており、現時点でそれを満たすのは `S256` だけです。
+</Aside>
+
+実装が正しいかは、仕様に載っている値で確かめられます。<Spec id="rfc7636" sec="B" /> の例では、`code_verifier` が `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk` のとき `code_challenge` は `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM` になります。このサイトの学習用実装は、この値をテストに使っています。
+
+### 2. 認可リクエスト
+
+クライアントはブラウザを認可エンドポイントへリダイレクトします。
+
+```http
+GET /authorize?response_type=code
+  &client_id=photo-printer
+  &redirect_uri=https%3A%2F%2Fclient.example%2Fcallback
+  &scope=photos.read
+  &state=k3Jx...（ランダム）
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256 HTTP/1.1
+Host: as.example
+```
+
+| パラメータ | 意味 | 根拠 |
+|---|---|---|
+| `response_type=code` | 認可コードフローを使う | <Spec id="rfc6749" sec="4.1.1" /> |
+| `client_id` | どのクライアントからの要求か | <Spec id="rfc6749" sec="4.1.1" /> |
+| `redirect_uri` | 認可コードの返送先。事前登録した値と**完全一致**で照合される | <Spec id="rfc6749" sec="4.1.1" />, <Spec id="rfc9700" sec="2.1" /> |
+| `scope` | 求める権限。スペース区切り | <Spec id="rfc6749" sec="3.3" /> |
+| `state` | CSRF 対策・ブラウザとの紐づけ | <Spec id="rfc6749" sec="4.1.1" />, <Spec id="rfc9700" sec="4.7.1" /> |
+| `code_challenge` | PKCE のチャレンジ | <Spec id="rfc7636" sec="4.3" /> |
+| `code_challenge_method=S256` | チャレンジの計算方法。**省略すると `plain` 扱い**になる | <Spec id="rfc7636" sec="4.3" /> |
+
+<GoCode file="learn/oauth/client.go" region="auth-url" />
+
+`code_verifier` そのものは**ここでは送りません**。認可サーバーはこの時点では「ハッシュ値」だけを受け取り、認可コードと一緒に覚えておきます（<Spec id="rfc7636" sec="4.4" />）。
+
+### 3. ユーザーの認証と同意
+
+認可サーバーはユーザーをログインさせ、「photo-printer が写真の読み取りを求めています」のような同意画面を出します。**ユーザーのパスワードを受け取るのは認可サーバーだけ**で、クライアントは一切触れません。これが OAuth を使う最大の理由です。
+
+### 4. 認可レスポンス（コールバック）
+
+ユーザーが許可すると、認可サーバーはブラウザを `redirect_uri` に戻します。
+
+```http
+HTTP/1.1 302 Found
+Location: https://client.example/callback?code=SplxlOBeZQQYbYS6WxSbIA
+  &state=k3Jx...
+  &iss=https%3A%2F%2Fas.example
+```
+
+<Spec id="rfc6749" sec="4.1.2" /> は、認可コードを**短命**にすること（最長 10 分を推奨）と、**1 回しか使えない**ことを求めています。2 回目の使用があれば、認可サーバーは要求を拒否し、可能ならそのコードで発行済みのトークンも失効させるべき（SHOULD）とされています。
+
+クライアントはコールバックで次の順に検証します。
+
+<GoCode file="learn/oauth/client.go" region="callback" />
+
+<Steps>
+
+1. **`iss` の検証**（<Spec id="rfc9207" sec="2.4" />）。複数の認可サーバーとやり取りするクライアントでは、攻撃者の認可サーバーとのやり取りを本物の認可サーバーとのものだと取り違えさせる「ミックスアップ攻撃」が成立しえます。<Spec id="rfc9700" sec="2.1" /> は、その場合の対策を必須とし、`iss` パラメータの利用を推奨しています。認可サーバーが `iss` を返すと分かっているなら、`iss` がないレスポンスも拒否します。
+
+2. **`state` の検証**。保存しておいた値と一致しなければ、このブラウザで始めたログインの続きではありません。攻撃者が自分のアカウントの認可コードを被害者に踏ませる CSRF（被害者が攻撃者のアカウントでログインしてしまう）を防ぎます。
+
+3. **エラーレスポンスの処理**。ユーザーが拒否すると `error=access_denied` などが返ります（<Spec id="rfc6749" sec="4.1.2.1" />）。<Spec id="rfc9207" sec="2.4" /> は、エラーレスポンスであっても本物の認可サーバーから来たとは限らないと注意しています。
+
+4. **認可コードの取り出し**。
+
+</Steps>
+
+### 5. トークンリクエスト
+
+クライアントは認可コードと `code_verifier` を、認可サーバーのトークンエンドポイントに**直接** POST します。
+
+```http
+POST /token HTTP/1.1
+Host: as.example
+Authorization: Basic cGhvdG8tcHJpbnRlcjpzM2NyZXQ=
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&code=SplxlOBeZQQYbYS6WxSbIA
+&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback
+&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+```
+
+<GoCode file="learn/oauth/client.go" region="exchange" />
+
+- `redirect_uri` は、認可リクエストに含めた場合は**同一の値**を送る必要があります（<Spec id="rfc6749" sec="4.1.3" />）。
+- confidential client（シークレットを安全に保持できるサーバーサイドのアプリ）はクライアント認証を行います。`client_secret_basic` では、client_id とシークレットを**それぞれ form-urlencode してから** Basic 認証に載せる決まりです（<Spec id="rfc6749" sec="2.3.1" />）。記号を含むシークレットで認証が通らない、というトラブルの原因になりやすい点です。
+- public client（SPA やネイティブアプリなどシークレットを保持できないアプリ）は `client_id` をフォームに含めます。
+
+### 6. 認可サーバーによる検証とトークンの発行
+
+認可サーバーは、受け取った `code_verifier` から同じ計算で challenge を作り、認可リクエスト時に保存した `code_challenge` と比較します（<Spec id="rfc7636" sec="4.6" />）。一致しなければ `invalid_grant` エラーです。
+
+<GoCode file="learn/oauth/pkce.go" region="server-verify" title="認可サーバー側の検証（learn/oauth/pkce.go）" />
+
+成功すると JSON でトークンが返ります（<Spec id="rfc6749" sec="5.1" />）。トークンを含むレスポンスには `Cache-Control: no-store` が付きます。
+
+```json
+{
+  "access_token": "2YotnFZFEjr1zCsicMWpAA",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "refresh_token": "tGzv3JOkF0XG5Qx2TlKWIA"
+}
+```
+
+## PKCE は何を防いでいるのか
+
+認可コードはブラウザを経由するので、漏れる可能性をゼロにはできません。ログ、リファラー、悪意あるブラウザ拡張、ネイティブアプリのカスタム URL スキームの乗っ取りなどの経路があります。PKCE は「漏れた認可コードだけでは何もできない」状態を作ります。
+
+### 攻撃 1: 認可コードの横取り
+
+攻撃者が認可コードを盗み、自分でトークンエンドポイントに送るケースです。正規のクライアントが PKCE を使っていれば、攻撃者は `code_verifier` を知らないので交換できません。`code_verifier` はクライアントの中にしかなく、ネットワークに出るのはトークンリクエストの 1 回だけだからです。
+
+### 攻撃 2: 認可コードの注入
+
+confidential client では、攻撃者が盗んだコードを自分でトークンに交換しようとしても、クライアントシークレットがないので失敗します。そこで攻撃者は、**盗んだコードを正規クライアントのコールバックに自分のブラウザから送り込みます**（<Spec id="rfc9700" sec="4.5" />）。クライアントは自分のシークレットを付けて交換してしまうため、攻撃者は**被害者のアカウントでクライアントにログインした状態**になります。
+
+```mermaid
+sequenceDiagram
+    actor A as 攻撃者のブラウザ
+    participant C as クライアント
+    participant AS as 認可サーバー
+
+    Note over A: 被害者の認可コード<br/>code_V を盗んでいる
+    A->>C: GET /login（攻撃者自身がログインを開始）
+    C-->>A: state_A, code_verifier_A をセッションに保存
+    A->>C: GET /callback?code=code_V&state=state_A
+    C->>AS: POST /token (code_V, code_verifier_A)
+    AS-->>C: ❌ invalid_grant<br/>code_V は被害者の challenge に紐づいている
+```
+
+PKCE があれば、認可コードは**それを要求したブラウザのセッションにある `code_verifier`** とセットでしか使えません。攻撃者のセッションの verifier では、被害者のコードは交換できません。学習用実装のテストではこのシナリオを再現しています。
+
+<GoCode file="learn/oauth/client_test.go" region="injection-test" />
+
+<Aside type="note" title="state があっても注入攻撃は防げない">
+上の図で攻撃者は**自分で**ログインを開始しているので、`state_A` は攻撃者のセッションと正しく一致します。`state` は「被害者のブラウザに攻撃者のコードを送り込む」CSRF は防げますが、その逆向きの注入攻撃は防げません。<Spec id="rfc9700" sec="2.1.1" /> が confidential client にも PKCE を推奨しているのはこのためです。
+</Aside>
+
+## state・PKCE・iss の役割の違い
+
+3 つとも「ランダムな値で照合する」ので混同されがちですが、守っているものが違います。
+
+| 仕組み | 照合する場所 | 主に防ぐもの | 要否 |
+|---|---|---|---|
+| `state` | クライアント（コールバック時） | CSRF（攻撃者のコードを被害者に踏ませる） | PKCE 対応を確認できない場合は必須（<Spec id="rfc9700" sec="2.1" />） |
+| PKCE | 認可サーバー（トークン交換時） | 認可コードの横取り・注入。CSRF も防げる | public client は必須、confidential client も推奨 |
+| `iss` | クライアント（コールバック時） | ミックスアップ攻撃 | 複数の認可サーバーと連携するなら対策必須 |
+
+<Spec id="rfc9700" sec="2.1" /> によれば、認可サーバーが PKCE をサポートしていることを確認できているクライアントは、CSRF 対策を PKCE に任せてもかまいません（MAY）。ただし `state` を併用しても害はありません。セッションとの紐づけを確かめる手段として、このサイトの実装例では両方使っています。
+
+## よくある間違い
+
+- **`code_verifier` をログイン試行ごとに作り直していない。** 固定値やユーザー単位の値は PKCE の意味をなくします。<Spec id="rfc9700" sec="2.1.1" /> は、PKCE の値がトランザクション固有であることを求めています。
+- **`code_verifier` や `state` をブラウザの URL やログに残す。** 保存先はサーバー側のセッション（またはネイティブアプリならアプリ内のメモリ）です。
+- **`code_challenge_method` を付け忘れる。** 省略時は `plain` として扱われます。
+- **コールバックの検証を「コードがあれば OK」で済ませる。** `state`（と `iss`）を先に検証します。
+- **認可サーバー側で、PKCE なしで始まったフローに `code_verifier` 付きのトークンリクエストを受け付ける。** 「PKCE ダウングレード攻撃」の原因になります（<Spec id="rfc9700" sec="4.8" />）。
+
+## まとめ
+
+- 認可コードフローは「ブラウザを経由してコードを受け取り、サーバー間通信でトークンに交換する」フロー。
+- PKCE は、認可コードを「それを要求したクライアントのそのトランザクション」に結びつける。漏れたコードの横取りと注入の両方を防ぐ。
+- クライアントは `S256` を使い、`code_verifier` をログイン試行ごとに生成してサーバー側で保持する。
+- コールバックでは `iss` → `state` → エラー → コードの順に確認する。
+
+## 次に読む
+
+- 実際に Go の Web アプリへ組み込む手順: [Go の Web アプリに認可コードフロー + PKCE を組み込む](../../../guides/client/oauth-webapp-go/)
+- 学習用実装の全体: [`learn/oauth`](https://github.com/kyosu-1/authx/tree/main/learn/oauth)

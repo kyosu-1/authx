@@ -1,0 +1,99 @@
+---
+/**
+ * Starlight の PageTitle を拡張し、タイトルの下に
+ * 「根拠とする仕様」「内容の確認日」「想定読者」を表示する。
+ */
+import Default from '@astrojs/starlight/components/PageTitle.astro';
+import { getSpec, specHref } from '../../data/specs';
+
+const data = Astro.locals.starlightRoute.entry.data as {
+	specs?: string[];
+	verified?: Date;
+	audience?: 'client' | 'server' | 'both';
+	template?: string;
+};
+const specList = (data.specs ?? []).map((id) => ({ id, entry: getSpec(id), href: specHref(id) }));
+const verified = data.verified
+	? data.verified.toISOString().slice(0, 10)
+	: undefined;
+const audienceLabel = {
+	client: '使う側（アプリ開発者）',
+	server: '作る側（認可サーバー / IdP 設計者）',
+	both: '使う側・作る側の両方',
+}[data.audience ?? 'both'];
+const show = data.template !== 'splash' && (specList.length > 0 || verified || data.audience);
+---
+
+<Default />
+{
+	show && (
+		<div class="page-meta not-content">
+			{data.audience && (
+				<div class="page-meta__row">
+					<span class="page-meta__key">想定読者</span>
+					<span>{audienceLabel}</span>
+				</div>
+			)}
+			{specList.length > 0 && (
+				<div class="page-meta__row">
+					<span class="page-meta__key">根拠とする仕様</span>
+					<ul class="page-meta__specs">
+						{specList.map((s) => (
+							<li>
+								<a href={s.href} title={s.entry.title} target="_blank" rel="noopener noreferrer">
+									{s.entry.label}
+								</a>
+							</li>
+						))}
+					</ul>
+				</div>
+			)}
+			{verified && (
+				<div class="page-meta__row">
+					<span class="page-meta__key">仕様との照合日</span>
+					<time datetime={verified}>{verified}</time>
+				</div>
+			)}
+		</div>
+	)
+}
+
+<style>
+	.page-meta {
+		margin-top: 1rem;
+		padding: 0.75rem 1rem;
+		border: 1px solid var(--sl-color-hairline);
+		border-radius: 0.5rem;
+		background: var(--sl-color-bg-nav);
+		font-size: var(--sl-text-sm);
+		display: grid;
+		gap: 0.35rem;
+	}
+	.page-meta__row {
+		display: flex;
+		gap: 0.75rem;
+		align-items: baseline;
+	}
+	.page-meta__key {
+		flex: 0 0 7.5em;
+		color: var(--sl-color-gray-3);
+		font-weight: 600;
+	}
+	.page-meta__specs {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem 0.75rem;
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+	@media (max-width: 40rem) {
+		.page-meta__row {
+			flex-direction: column;
+			gap: 0.1rem;
+		}
+		.page-meta__key {
+			flex-basis: auto;
+		}
+	}
+</style>

@@ -1,0 +1,47 @@
+---
+/**
+ * 仕様の該当箇所へのリンク。
+ *
+ * 例:
+ *   <Spec id="rfc6749" sec="4.1.2" />            → RFC 6749 §4.1.2
+ *   <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" />
+ *   <Spec id="rfc7636" />                        → RFC 7636
+ *   <Spec id="rfc7636" sec="4.2">任意の文言</Spec>
+ */
+import { getSpec, specHref } from '../data/specs';
+
+interface Props {
+	id: string;
+	sec?: string;
+	anchor?: string;
+}
+
+const { id, sec, anchor } = Astro.props;
+const entry = getSpec(id);
+if (sec && entry.anchorStyle === 'none' && !anchor) {
+	throw new Error(
+		`[Spec] "${id}" は節番号からリンクを作れません。anchor 属性で節のアンカーを指定してください（sec="${sec}"）`,
+	);
+}
+const href = specHref(id, { sec, anchor });
+const text = sec ? `${entry.label} §${sec}` : entry.label;
+const hasSlot = Astro.slots.has('default');
+---
+
+<a class="spec-ref" href={href} title={entry.title} target="_blank" rel="noopener noreferrer"
+	>{hasSlot ? <slot /> : text}</a
+>
+
+<style>
+	.spec-ref {
+		white-space: nowrap;
+		font-feature-settings: 'palt' 0;
+	}
+	.spec-ref::after {
+		content: '↗';
+		font-size: 0.7em;
+		margin-inline-start: 0.1em;
+		vertical-align: super;
+		opacity: 0.6;
+	}
+</style>

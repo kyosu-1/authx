@@ -1,0 +1,101 @@
+/*
+ * authx サイトのテーマ調整。
+ * 日本語の長文を読みやすくすることを最優先にしている。
+ */
+
+:root {
+	--sl-font: 'Inter', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', 'Yu Gothic UI',
+		'Meiryo', system-ui, sans-serif;
+	--sl-font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, Menlo, Consolas, monospace;
+	--sl-content-width: 48rem;
+	--sl-line-height: 1.85;
+}
+
+/* ダークテーマ（既定） */
+:root {
+	--sl-color-accent-low: #1b2550;
+	--sl-color-accent: #5c7cfa;
+	--sl-color-accent-high: #c5d0ff;
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #e7eaf2;
+	--sl-color-gray-2: #c2c8d6;
+	--sl-color-gray-3: #8a93a8;
+	--sl-color-gray-4: #545c70;
+	--sl-color-gray-5: #353b4a;
+	--sl-color-gray-6: #22262f;
+	--sl-color-black: #16181e;
+}
+
+/* ライトテーマ */
+:root[data-theme='light'] {
+	--sl-color-accent-low: #dbe4ff;
+	--sl-color-accent: #3b5bdb;
+	--sl-color-accent-high: #1e3a8a;
+	--sl-color-white: #14161c;
+	--sl-color-gray-1: #23262f;
+	--sl-color-gray-2: #3a3f4c;
+	--sl-color-gray-3: #5b6274;
+	--sl-color-gray-4: #8b92a5;
+	--sl-color-gray-5: #c3c8d4;
+	--sl-color-gray-6: #eceef3;
+	--sl-color-gray-7: #f6f7f9;
+	--sl-color-black: #ffffff;
+}
+
+/* 本文の可読性 */
+.sl-markdown-content {
+	letter-spacing: 0.01em;
+	font-feature-settings: 'palt' 1;
+}
+.sl-markdown-content :is(h2, h3, h4) {
+	letter-spacing: 0;
+	font-feature-settings: 'palt' 1;
+}
+.sl-markdown-content h2 {
+	padding-bottom: 0.35rem;
+	border-bottom: 1px solid var(--sl-color-hairline);
+	margin-top: 2.75rem;
+}
+.sl-markdown-content code:not(pre code) {
+	font-size: 0.88em;
+	padding: 0.1em 0.35em;
+	border-radius: 0.3em;
+}
+
+/* 表: 仕様の比較表が多いので詰めすぎない */
+.sl-markdown-content table {
+	font-size: var(--sl-text-sm);
+	line-height: 1.6;
+}
+.sl-markdown-content th {
+	white-space: nowrap;
+}
+
+/* Mermaid 図 */
+.sl-markdown-content pre.mermaid {
+	background: transparent;
+	border: 1px solid var(--sl-color-hairline);
+	border-radius: 0.5rem;
+	padding: 1rem;
+	text-align: center;
+	overflow-x: auto;
+}
+
+/* Excalidraw 図（ライト/ダーク切り替え） */
+.diagram {
+	margin-block: 1.5rem;
+	text-align: center;
+}
+.diagram img {
+	max-width: 100%;
+	height: auto;
+}
+.diagram figcaption {
+	font-size: var(--sl-text-sm);
+	color: var(--sl-color-gray-3);
+	margin-top: 0.5rem;
+}
+:root[data-theme='light'] .diagram .diagram--dark,
+:root:not([data-theme='light']) .diagram .diagram--light {
+	display: none;
+}
