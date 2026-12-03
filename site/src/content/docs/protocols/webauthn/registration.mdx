@@ -106,7 +106,7 @@ RP のサーバーは、まず `navigator.credentials.create()` に渡すオプ�
 `alg` の値は IANA の COSE Algorithms レジストリの番号です（<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />）。-257（RS256）は <Spec id="rfc8812" sec="2" /> で WebAuthn のために登録されたものです。
 
 <Aside type="note" title="RFC 9864 の「完全指定」アルゴリズムとのずれ">
-<Spec id="rfc9864" /> は、曲線まで 1 つに決まる「完全指定」の識別子（-9 ESP256、-19 Ed25519 など）を定義し、従来の -7（ES256）や -8（EdDSA）を IANA レジストリ上で「Deprecated」にしました。ところが WebAuthn Level 3 は、`pubKeyCredParams` に -9・-51・-52・-19 を含めることを**推奨しない**（NOT RECOMMENDED）としています（<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />）。WebAuthn の中では -7 は P-256 に、-8 は Ed25519 に限定されている（<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />）ので意味は同じで、新しい識別子に対応していない実装が多いためです。WebAuthn では従来の -7・-8・-257 を使ってください。
+<Spec id="rfc9864" /> は、曲線まで 1 つに決まる「完全指定」の識別子（-9 ESP256、-19 Ed25519 など）を定義し、従来の -7（ES256）や -8（EdDSA）を IANA レジストリ上で「Deprecated」にしました。ところが WebAuthn Level 3 は、`pubKeyCredParams` に -9・-51・-52・-19 を含めることを**推奨しない**（NOT RECOMMENDED）としています（<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />）。WebAuthn の中では -7 は P-256 に、-8 は Ed25519 に限定されている（<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />）ので意味は同じで、新しい識別子に対応していない実装が多いためです。仕様は代わりに（または併せて）従来の識別子を使うよう求めているので、このサイトでは、WebAuthn では従来の -7・-8・-257 を使うことをおすすめします。
 </Aside>
 
 ## 2. 応答の中身
@@ -264,7 +264,7 @@ WebAuthn で使う CBOR は、すべて **CTAP2 canonical CBOR**（整数と長�
 | 25 | `credentialId` が 1023 バイト以下 | 超えていたら失敗させるべき（SHOULD） |
 | 26 | `credentialId` がまだどのユーザーにも登録されていない | 登録済みなら失敗させるべき（SHOULD） |
 
-手順 26 には具体的な攻撃が想定されています。仕様の注記によると、Self 以外のアテステーションでは「登録時に秘密鍵を持っていること」の自己署名による証明がありません。攻撃者が何らかの方法で被害者の credential ID と公開鍵を手に入れ、それを**自分のアカウントに**登録できたとします。RP がそれを受け入れて被害者の既存の登録を置き換えてしまうと、被害者が次にパスキーでログインしたとき、**攻撃者のアカウントにログインさせられ**ます。被害者がそのまま保存したデータは攻撃者に読まれます。
+手順 26 には具体的な攻撃が想定されています。仕様の注記によると、Self 以外のアテステーションでは「登録時に秘密鍵を持っていること」の自己署名による証明がありません。攻撃者が何らかの方法で被害者の credential ID と公開鍵を手に入れ、それを**自分のアカウントに**登録できたとします。RP がそれを受け入れて被害者の既存の登録を置き換えてしまうと、クレデンシャルがディスカバラブル（パスキー）の場合、被害者が次にパスキーでログインしたとき、**攻撃者のアカウントにログインさせられ**ます。被害者がそのまま保存したデータは攻撃者に読まれます。
 
 <Aside type="caution" title="ライブラリが確かめてくれるとは限らない">
 手順 26 はデータベース全体を見ないと確かめられないので、ライブラリではなくアプリの責任になることが多い手順です。例えば go-webauthn（v0.18.2）はこの確認をしません。credential ID の列に一意制約を付けておくのが確実です（[Go のガイド](../../../guides/client/passkey-go/)を参照）。

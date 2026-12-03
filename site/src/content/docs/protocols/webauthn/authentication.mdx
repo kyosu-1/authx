@@ -92,7 +92,7 @@ sequenceDiagram
 | `clientDataJSON` | ブラウザが作る JSON。`type` は `"webauthn.get"` |
 | `authenticatorData` | authenticator data。登録と違って AT フラグは立たず（MUST NOT、<Spec id="webauthn" sec="6.1" anchor="sctn-authenticator-data" />）、公開鍵は入っていない |
 | `signature` | `authenticatorData` と `SHA-256(clientDataJSON)` を連結したものへの署名 |
-| `userHandle` | 登録時の `user.id`。discoverable credential なら返ってくる |
+| `userHandle` | 登録時の `user.id`。`allowCredentials` が空なら認証器は必ず返す（MUST）。空でなければ返さないこともある（<Spec id="webauthn" sec="5.2.2" anchor="iface-authenticatorassertionresponse" />） |
 
 署名対象に `clientDataJSON` のハッシュが入っているので、origin や challenge を書き換えると署名が合わなくなります。`authenticatorData` も署名対象なので、UV フラグを後から立てるといった改ざんもできません。
 

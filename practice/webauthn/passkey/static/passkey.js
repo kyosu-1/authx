@@ -46,7 +46,7 @@ let conditionalRequest = null;
 // #region signin
 // 「パスキーでログイン」ボタン。モーダルの選択画面が出る。
 export async function signInWithPasskey() {
-  // 待機中の conditional なリクエストがあれば先に中止する（ブラウザは get() を同時に 1 つしか処理しない）
+  // 待機中の conditional なリクエストがあれば先に中止する（主要なブラウザは、同時に複数の get() を受け付けない）
   conditionalRequest?.abort();
   const { publicKey } = await postJSON("/passkey/login/begin");
   const credential = await navigator.credentials.get({

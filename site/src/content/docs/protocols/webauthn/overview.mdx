@@ -183,7 +183,7 @@ discoverable credential とは、RP が credential ID（どの鍵を使ってほ
 
 パスキーだけでログインさせる（パスワードを併用しない）なら、UV が重要です。UV があれば、「認証器を持っている（所持）」と「PIN や生体で本人と確認された（知識または生体）」の 2 つの要素を 1 回の操作で満たせます。UV がない場合、端末を拾っただけの人でもログインできてしまいます。
 
-RP は `userVerification` オプションで UV の要否を伝えます。値は `required`・`preferred`（既定）・`discouraged` の 3 つです（<Spec id="webauthn" sec="5.8.6" anchor="enum-userVerificationRequirement" />）。`preferred` の場合、UV なしの応答が返ってくることもあるので、UV が必要な操作ならサーバー側で UV フラグを確かめます。
+RP は `userVerification` オプションで UV の要否を伝えます。値は `required`・`preferred`（既定）・`discouraged` の 3 つです（<Spec id="webauthn" sec="5.8.6" anchor="enum-userVerificationRequirement" />）。`preferred` の場合、UV なしの応答が返ってくることもあります。UV が必要な操作なら `required` を指定し、サーバー側でも UV フラグを確かめます（[認証の手順 17](../authentication/#手順-1519-authenticator-data-の検証)）。
 
 <GoCode file="learn/webauthn/authdata.go" region="flags" />
 
@@ -218,7 +218,7 @@ RP は `userVerification` オプションで UV の要否を伝えます。値�
 |---|---|
 | パスキー＝同期される鍵 | 仕様上は discoverable credential のこと。同期されないパスキーもある |
 | 生体情報がサーバーに送られる | 送られない。生体認証は認証器の中で行われ、RP に届くのは UV フラグと署名だけ |
-| FIDO2 と WebAuthn は別の競合する規格 | FIDO2 は WebAuthn（W3C）と CTAP（FIDO Alliance）を合わせたプロジェクト名 |
+| FIDO2 と WebAuthn は別の競合する規格 | FIDO2 は、WebAuthn（W3C）と CTAP（FIDO Alliance）を合わせた呼び名として一般に使われている |
 | WebAuthn を使えばサーバー側の検証は不要 | RP は §7 の検証手順を自分で（またはライブラリで）実行しなければならない |
 | 署名が検証できれば origin の確認は要らない | origin の確認は MUST。偽サイトや想定外のサブドメインからの応答を拒否するため |
 

@@ -52,7 +52,7 @@ go-webauthn は、オプションの組み立てと §7.1・§7.2 の検証手�
 
 1. ### RP ID とオリジンを決めて設定を作る
 
-   **RP ID** はパスキーのスコープになるドメインです。登録済みのパスキーは RP ID に結びつくので、あとから変えられません（[RP ID のルール](../../../protocols/webauthn/overview/#rp-id-のルール)）。**オリジン**は、ブラウザが `clientDataJSON` に書き込む値（`https://example.com` など）で、go-webauthn はこれを完全一致で照合します。
+   **RP ID** はパスキーのスコープになるドメインです。登録済みのパスキーは RP ID に結びつくので、あとから変えられません（[RP ID のルール](../../../protocols/webauthn/overview/#rp-id-のルール)）。**オリジン**は、ブラウザが `clientDataJSON` に書き込む値（`https://example.com` など）で、go-webauthn はこれを設定したオリジンとスキーム・ホスト・ポートが一致するかで照合します（前方一致やサブドメインの許容はしません）。
 
    <GoCode file="practice/webauthn/passkey/passkey.go" region="config" />
 
@@ -130,7 +130,7 @@ go-webauthn は、オプションの組み立てと §7.1・§7.2 の検証手�
 
    - `FinishPasskeyLogin` には、`userHandle` からユーザーを引く関数を渡します。go-webauthn は、そのユーザーが `rawID` のクレデンシャルを持っているか、`userHandle` がユーザーの `WebAuthnID()` と一致するかを確かめます（§7.2 手順 6）
    - 返ってきた `Credential` には、新しい `SignCount` や `Flags.BackupState` が反映されています。**必ず保存し直します**（§7.2 手順 24）
-   - 署名カウンタが増えていなかった場合、go-webauthn はエラーにせず `Authenticator.CloneWarning` を `true` にするだけです。どう扱うかはアプリが決めます。例ではログインを拒否し、ほかのパスキーやアカウント復旧を使ってもらう方針にしています（[署名カウンタ](../../../protocols/webauthn/authentication/#署名カウンタ)）
+   - 署名カウンタが増えていなかった場合、go-webauthn はエラーにせず `Authenticator.CloneWarning` を `true` にするだけです。どう扱うかはアプリが決めます。例ではログインを拒否し、ほかのパスキーやアカウント復旧を使ってもらう方針にしています。go-webauthn はこのフラグを自動では下ろさないので、例のように `true` のまま保存すると、**そのパスキーでは以後ずっとログインできなくなります**。運用で調査して問題がなければ、管理者がフラグを下ろすか、パスキーを登録し直してもらう流れを用意してください（[署名カウンタ](../../../protocols/webauthn/authentication/#署名カウンタ)）
    - ログインに成功したら、セッション ID を**新しく発行**します（セッション固定攻撃の対策）
 
 7. ### ブラウザ側を書く
@@ -200,7 +200,7 @@ go-webauthn は、オプションの組み立てと §7.1・§7.2 の検証手�
    ```js
    // 「パスキーでログイン」ボタン。モーダルの選択画面が出る。
    export async function signInWithPasskey() {
-     // 待機中の conditional なリクエストがあれば先に中止する（ブラウザは get() を同時に 1 つしか処理しない）
+     // 待機中の conditional なリクエストがあれば先に中止する（主要なブラウザは、同時に複数の get() を受け付けない）
      conditionalRequest?.abort();
      const { publicKey } = await postJSON("/passkey/login/begin");
      const credential = await navigator.credentials.get({
