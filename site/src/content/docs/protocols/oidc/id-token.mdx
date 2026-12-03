@@ -1,0 +1,255 @@
+---
+title: ID トークンの検証
+description: ID トークンに何が入っていて、RP はそれをどの順にどう検証しなければならないのか。OpenID Connect Core §3.1.3.7 の手順を 1 つずつ、攻撃シナリオと動くコードで読み解く。nonce・state・PKCE の役割の違いも整理する。
+sidebar:
+  order: 2
+specs: [oidc-core, rfc9700, rfc7519, rfc7515, rfc8725, rfc6749]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+**ID トークン**は、OP が「どのユーザーを、いつ、どのように認証したか」を RP に伝える署名付きの JWT です。RP は、ID トークンを受け取ったら**必ず検証してから**中身を信用します（MUST、<Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" />）。
+
+検証を 1 つでも省くと、別のアプリに宛てた ID トークンや、攻撃者が別のログイン試行で手に入れた ID トークンを受け入れてしまいます。この記事では、仕様が定める検証手順を 1 つずつ、何を防いでいるのかと一緒に見ていきます。
+
+<Aside type="tip" title="この記事で分かること">
+- ID トークンに入っているクレームの意味
+- <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> の 13 の手順と、それぞれの強さ（MUST / SHOULD / MAY）
+- `nonce` の作り方と、`state`・PKCE との役割の違い
+- ライブラリに任せきりにしてはいけない部分
+</Aside>
+
+## ID トークンの中身
+
+ID トークンは JWT（<Spec id="rfc7519" />）で、署名されていなければなりません（MUST、<Spec id="oidc-core" sec="2" anchor="IDToken" />）。ヘッダとクレームの例を示します。
+
+```json
+// ヘッダ
+{ "alg": "RS256", "kid": "1e9gdk7" }
+
+// クレーム（ペイロード）
+{
+  "iss": "https://server.example.com",
+  "sub": "24400320",
+  "aud": "s6BhdRkqt3",
+  "nonce": "n-0S6_WzA2Mj",
+  "exp": 1311281970,
+  "iat": 1311280970,
+  "auth_time": 1311280969,
+  "acr": "urn:mace:incommon:iap:silver"
+}
+```
+
+| クレーム | 必須 | 意味 |
+|---|---|---|
+| `iss` | 必須 | 発行した OP の issuer 識別子。`https` の URL で、クエリとフラグメントを含まない。大文字小文字を区別する |
+| `sub` | 必須 | OP の中でユーザーを識別する値。別のユーザーに再割り当てされない。ASCII で 255 文字以内 |
+| `aud` | 必須 | 受け取り手。RP の `client_id` を必ず含む。文字列 1 つか文字列の配列 |
+| `exp` | 必須 | 有効期限。この時刻以降、RP は受け入れてはいけない |
+| `iat` | 必須 | 発行時刻 |
+| `auth_time` | 条件付き | ユーザーが実際に認証した時刻。`max_age` を送った場合などは必須 |
+| `nonce` | 条件付き | 認証リクエストで送った `nonce` をそのまま返したもの。リクエストに含めた場合は必須 |
+| `acr` | 任意 | 満たした認証コンテキストクラス（認証の強さの区分） |
+| `amr` | 任意 | 使われた認証方式（パスワード、OTP など） |
+| `azp` | 任意 | 認可された当事者（authorized party）。この仕様の範囲外の拡張を使うときだけ現れる |
+| `at_hash` | 任意 | アクセストークンのハッシュ（<Spec id="oidc-core" sec="3.1.3.6" anchor="CodeIDToken" />） |
+
+時刻はいずれも 1970-01-01T00:00:00Z からの秒数です。ここにないクレーム（`email` など）が入っていてもよく、理解できないクレームは無視しなければなりません（MUST）。
+
+ヘッダについては、ID トークンは `jku`・`jwk`・`x5u`・`x5c` ヘッダを使うべきではない（SHOULD NOT）とされています。検証に使う鍵は、Discovery やクライアント登録で事前に伝えられるものだからです。また `alg` に `none` を使ってはいけません（MUST NOT。例外は、認可エンドポイントから ID トークンを返さないフローで、クライアントが登録時に明示的に `none` を求めた場合だけです）。
+
+このサイトの学習用実装では、クレームを次の構造体に読み込みます。
+
+<GoCode file="learn/oidc/idtoken.go" region="claims" />
+
+<Aside type="note" title="exp はセッションの長さではない">
+<Spec id="oidc-core" sec="2" anchor="IDToken" /> は、ID トークンの有効期限は RP と OP の間の認証済みセッションの長さとは無関係だと注記しています。ID トークンは「ログインの瞬間」の証拠です。ログイン後のセッションの長さは、アプリが自分のセッションで管理します。
+</Aside>
+
+## 検証の全体像
+
+RP がトークンレスポンスを受け取ったら、OAuth 2.0 の規則に従ったうえで、ID トークンを <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> の手順で検証します（MUST、<Spec id="oidc-core" sec="3.1.3.5" anchor="TokenResponseValidation" />）。その前の認可レスポンス（コールバック）も、OAuth 2.0 の規則（`state` の検証など）に従って検証します（MUST、<Spec id="oidc-core" sec="3.1.2.7" anchor="AuthResponseValidation" />）。
+
+| 手順 | 内容 | 強さ |
+|---|---|---|
+| 1 | 暗号化されていれば復号する。暗号化を取り決めたのに暗号化されていなければ拒否する | 拒否は SHOULD |
+| 2 | `iss` が OP の issuer 識別子と完全一致する | MUST |
+| 3 | `aud` に自分の `client_id` が含まれる。信頼していない受け取り手が含まれていれば拒否する | MUST |
+| 4 | `azp` を生じる拡張を使っているなら、その拡張の規定どおりに `azp` を検証する | SHOULD |
+| 5 | 手順 4 の検証には、`azp` が自分の `client_id` であることの確認を含めてよい | MAY |
+| 6 | 署名を検証する。トークンエンドポイントから直接受け取った場合は、TLS のサーバー検証で代えてもよい | 署名検証は MUST（代替は MAY） |
+| 7 | `alg` は既定の `RS256` か、登録時に指定したもの | SHOULD |
+| 8 | `HS256` などの MAC なら、`client_secret` を鍵にして検証する | — |
+| 9 | 現在時刻が `exp` より前 | MUST |
+| 10 | `iat` が現在時刻から離れすぎていれば拒否してよい | 許容範囲はクライアントが決める |
+| 11 | `nonce` を送ったなら、同じ値の `nonce` が入っている | MUST（リプレイの確認は SHOULD） |
+| 12 | `acr` を要求したなら、値が適切か確認する | SHOULD |
+| 13 | `auth_time` を要求した（`max_age` を含む）なら確認し、時間が経ちすぎていれば再認証を求める | SHOULD |
+
+<Aside type="caution" title="仕様の版に注意">
+手順 4〜5 の `azp` の扱いは、2023 年 12 月の errata set 2 で変わりました。それ以前の版には「`aud` が複数なら `azp` があることを確認すべき」という手順がありましたが、現行版にはありません。古い解説記事を読むときは注意してください。
+</Aside>
+
+学習用実装では、検証器の設定（事前に決まっている値）と、認証リクエストで送った値（ログイン試行ごとに変わる値）を分けています。
+
+<GoCode file="learn/oidc/idtoken.go" region="validator" />
+
+コードでは**署名を最初に検証**します。仕様の手順の番号は署名検証より先に `iss` などを並べていますが、署名を確かめる前のペイロードは誰でも書けるので、中身を読むのは署名検証のあとにします。以下、コードの順に見ていきます。
+
+## 署名とアルゴリズム（手順 1、6〜8）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-signature" />
+
+<Steps>
+
+1. **暗号化された ID トークン**（JWE）は、この実装では扱いません。JWS Compact Serialization は `.` で区切られた 3 つの部分、JWE は 5 つの部分からなるので、解析の段階で拒否されます。
+
+2. **鍵は OP が公開したものだけを使います。** 「クライアントは issuer が提供する鍵を使わなければならない」（MUST）とされています。ここでは JWS ヘッダの `kid` をもとに、OP の `jwks_uri` から取得した JWK Set から鍵を選びます（取得とキャッシュは [Discovery と鍵のローテーション](../discovery/) で解説します）。トークン自身が `jku` や `jwk` ヘッダで「この鍵で検証して」と指定してきても使いません。
+
+3. **アルゴリズムは許可リストで決めます。** `alg` は既定の `RS256` か、クライアント登録時に `id_token_signed_response_alg` で指定したものであるべき（SHOULD）とされています。学習用実装は、許可リストが空なら `RS256` だけを受け入れます。`none` や、検証側が想定していない `HS256` は、ヘッダに書かれていても受け入れません。
+
+</Steps>
+
+<Aside type="note" title="TLS で署名検証を省いてよい、の意味">
+認可コードフローでは、ID トークンはトークンエンドポイントから TLS で直接受け取るので、仕様は「TLS のサーバー検証を、署名の検証の代わりに issuer の確認に使ってもよい（MAY）」としています。ただし、これは「受け取った経路」についての話です。ID トークンをあとで別の場所に渡したり保存したりすると、その前提は崩れます。このサイトでは、**常に署名を検証する**ことをおすすめします。主要なライブラリ（Go の `go-oidc` など）も、既定で署名を検証します。
+</Aside>
+
+`alg: none` のトークン、`alg` を `HS256` に書き換えて公開鍵を HMAC の鍵として使わせる「アルゴリズム混同攻撃」、`jku` ヘッダで攻撃者の鍵を指定する攻撃は、JWT 全般に共通する攻撃です。詳しくは [JWT の検証](../../jose/jwt-validation/) を参照してください。学習用実装のテストでは、これらがすべて拒否されることを確かめています。
+
+## iss の検証（手順 2）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-iss" />
+
+OP の issuer 識別子（通常は Discovery で取得し、検証したもの）は、`iss` クレームと**完全一致**しなければなりません（MUST）。正規化（末尾のスラッシュを取る、大文字小文字をそろえるなど）をしてから比較してはいけません。`iss` は大文字小文字を区別する URL で、issuer のパスも識別子の一部だからです（<Spec id="oidc-core" sec="16.15" anchor="IssuerIdentifier" />）。
+
+この確認がないと、RP が複数の OP に対応している場合に、ある OP が発行した ID トークンを別の OP のものとして受け入れてしまいます。悪意ある OP は、自分の発行する ID トークンに好きな `sub` を入れられます。
+
+## aud の検証（手順 3）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-aud" />
+
+`aud` に自分の `client_id` が含まれていなければ拒否します（MUST）。`aud` に複数の値があり、その中に**信頼していない受け取り手**が含まれている場合も拒否しなければなりません（MUST）。
+
+これが [OpenID Connect の全体像](../overview/) で説明した「トークンのすり替え」への対策です。攻撃者が自分のアプリで被害者の ID トークンを手に入れても、その `aud` は攻撃者のアプリの `client_id` なので、正規の RP は受け入れません。
+
+<GoCode file="learn/oidc/idtoken_test.go" region="attack-substitution" />
+
+## azp の扱い（手順 4〜5）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-azp" />
+
+`azp`（authorized party、ID トークンが発行された当事者）は、現行版では「実際には、この仕様の範囲外の拡張を使うときにだけ現れる。そうした拡張を使わない実装は、`azp` を使わず、現れても無視することが推奨される」と説明されています（<Spec id="oidc-core" sec="2" anchor="IDToken" />）。
+
+拡張を使っていて `azp` が現れるなら、その拡張の規定に従って検証すべき（SHOULD）で、その検証には「`azp` が自分の `client_id` であることの確認」を含めてもよい（MAY）とされています。学習用実装では、`CheckAuthorizedParty` を有効にしたときだけ、この確認を行います。
+
+## exp の検証（手順 9）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-exp" />
+
+現在時刻は `exp` より**前**でなければなりません（MUST）。`exp` と同じ時刻はもう受け入れません。サーバー間の時計のずれに備えて、数分以内の小さな猶予（leeway）を設けてもかまいません（MAY、<Spec id="oidc-core" sec="2" anchor="IDToken" />）。
+
+`nbf` は ID トークンの標準クレームではありませんが、JWT として `nbf` が付いていれば、その時刻より前には受け入れません（<Spec id="rfc7519" sec="4.1.5" />）。
+
+## iat の検証（手順 10）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-iat" />
+
+`iat` を使って、現在時刻から離れすぎた時刻に発行されたトークンを拒否できます。仕様はこの目的を「リプレイ攻撃を防ぐために `nonce` を保存しておく期間を限定するため」と説明しています。許容範囲はクライアントごとに決めてよいとされています。
+
+## nonce の検証（手順 11）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-nonce" />
+
+認証リクエストで `nonce` を送ったなら、ID トークンに `nonce` クレームがあり、その値が送った値と同じでなければなりません（MUST）。さらに、`nonce` の値でリプレイを確認すべき（SHOULD）とされています（方法はクライアントが決めます）。
+
+<Spec id="oidc-core" sec="2" anchor="IDToken" /> は、ID トークンに `nonce` がある場合、クライアントはその値が認証リクエストで送った値と等しいことを確認しなければならない（MUST）とも定めています。学習用実装は、`nonce` を送っていないのに ID トークンに `nonce` が入っている場合も拒否します。
+
+### nonce は何を防ぐのか
+
+`nonce` は、ID トークンを「このブラウザで始めた、このログイン試行」に結びつけます（<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />）。
+
+**認可コードの注入**（<Spec id="rfc9700" sec="4.5" />）を例にします。攻撃者は被害者の認可コードを盗み、自分のブラウザで始めたログインのコールバックに送り込みます。RP がそのコードを交換すると、OP は被害者のログイン時の `nonce` を入れた ID トークンを返します。RP は攻撃者のセッションに保存した `nonce` と比べるので、一致せずに拒否できます。
+
+<GoCode file="learn/oidc/idtoken_test.go" region="attack-code-injection" />
+
+### nonce の作り方
+
+`nonce` には、攻撃者に推測されないだけの十分なエントロピーが必要です（MUST、<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />）。
+
+<GoCode file="learn/oidc/nonce.go" region="nonce" />
+
+<Spec id="oidc-core" sec="15.5.2" anchor="NonceNotes" /> は、`nonce` はセッションごとの状態を含み、攻撃者に推測できないものである必要があるとし、サーバー側に状態を持たない構成向けの方法も紹介しています。乱数を HttpOnly のセッション Cookie に保存し、そのハッシュを `nonce` として送る方法です。ID トークンが返ってきたら、Cookie の値のハッシュと比べます。
+
+<GoCode file="learn/oidc/nonce.go" region="nonce-hash" />
+
+## acr の検証（手順 12）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-acr" />
+
+`acr_values` パラメータなどで認証コンテキストクラスを要求したなら、返ってきた `acr` が適切か確認すべきです（SHOULD）。`acr` の値の意味と処理は Core の範囲外で、RP と OP の間で取り決めます。なお `acr` が `"0"` の認証は、金銭的価値のあるリソースへのアクセスの認可に使うべきではない（SHOULD NOT）とされています（<Spec id="oidc-core" sec="2" anchor="IDToken" />）。
+
+## auth_time と max_age の検証（手順 13）
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-auth-time" />
+
+`max_age` は「最後にユーザーが能動的に認証してから、何秒以内であってほしいか」を OP に伝える認証リクエストのパラメータです（<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />）。経過時間がこれを超えていれば、OP はユーザーを再認証しようとしなければならず（MUST）、`max_age` を使った場合、ID トークンには `auth_time` が必ず含まれます（MUST）。`max_age=0` は `prompt=login`（再認証の要求）と同じ意味です。
+
+RP は `auth_time` を確認し、時間が経ちすぎていれば再認証を求めるべきです（SHOULD）。送金やパスワード変更の前に「直近に認証したこと」を求める、といった使い方をします。OP が再認証をしなかった場合に備えて、RP 側でも確かめます。
+
+## at_hash（任意）
+
+認可コードフローでも、ID トークンに `at_hash` があれば、同じトークンレスポンスで受け取ったアクセストークンとの対応を確認してもかまいません（MAY、<Spec id="oidc-core" sec="3.1.3.8" anchor="CodeFlowTokenValidation" />）。`at_hash` は、`alg` と同じハッシュ関数（`RS256` なら SHA-256）でアクセストークンのハッシュを計算し、その左半分を base64url エンコードした値です（<Spec id="oidc-core" sec="3.1.3.6" anchor="CodeIDToken" />）。学習用実装では扱いませんが、Go の `go-oidc` には `VerifyAccessToken` があります。
+
+## nonce・state・PKCE の関係
+
+3 つとも「ランダムな値をログイン試行に結びつけて照合する」仕組みなので混同されがちです。
+
+| 仕組み | 照合する場所 | 主に防ぐもの |
+|---|---|---|
+| `state` | RP（コールバック時） | CSRF（攻撃者の認可レスポンスを被害者のブラウザに送り込む） |
+| PKCE | OP（トークン交換時） | 認可コードの横取り・注入。CSRF も防げる |
+| `nonce` | RP（ID トークンの検証時） | 認可コードの注入、ID トークンのリプレイ。OpenID Connect では CSRF 対策にもなる |
+
+<Spec id="rfc9700" sec="2.1" /> は「OpenID Connect のフローでは、`nonce` パラメータが CSRF 対策を提供する」と述べています。さらに <Spec id="rfc9700" sec="2.1.1" /> は、認可コードの注入を防ぐ手段として、**confidential client**（シークレットを安全に持てるサーバーサイドのアプリ）の OpenID Connect クライアントは、追加の注意を払えば PKCE の代わりに `nonce` を使ってもよい（MAY）としています。その「追加の注意」は <Spec id="rfc9700" sec="4.5.3.2" /> にあります。
+
+- トークンエンドポイントから得た ID トークンの `nonce` を検証しなければならない（MUST）。認可レスポンスでも ID トークンを受け取っていた場合（`response_type=code id_token` など）でも同じ。
+- その検証に成功するまで、すべてのトークン（ID トークンとアクセストークン）を無視し、ほかの目的に使ってはならない（MUST）。
+
+一方で、`nonce` は **public client**（SPA やネイティブアプリ）の認可コードを守れません。攻撃者は盗んだコードを注入する必要がなく、トークンエンドポイントに直接送れば済むからです。public client は PKCE を使わなければなりません（MUST、<Spec id="rfc9700" sec="2.1.1" />）。PKCE の値も `nonce` も、トランザクション固有で、ログインを始めたクライアントとユーザーエージェントに安全に結びつけなければなりません（MUST）。
+
+<Aside type="tip" title="このサイトのおすすめ">
+`state`・`nonce`・PKCE の **3 つすべて**を使い、ログイン試行ごとに新しく生成して、サーバー側のセッションに保存してください。3 つ使っても困ることはなく、OP が PKCE に対応しているかを気にせずに済みます。実装例は [Go の Web アプリに OpenID Connect でログインを組み込む](../../../guides/client/oidc-login-go/) にあります。
+</Aside>
+
+## 検証に通ったら
+
+検証済みの ID トークンから得た `iss` と `sub` の組で、アプリのユーザーを特定します（<Spec id="oidc-core" sec="5.7" anchor="ClaimStability" />）。`email` などでユーザーを特定してはいけません。理由は [OpenID Connect の全体像](../overview/) で解説しています。
+
+そのうえで、アプリ自身のセッションを作ります。ID トークンそのものをセッションの代わりに使い回したり、API へのアクセスに使ったりはしません。
+
+## よくある間違い
+
+- **ライブラリが全部検証してくれると思い込む。** たとえば Go の `go-oidc` は、`nonce`・`acr`・`auth_time` を検証しません。使っているライブラリが何を検証し、何を検証しないかをドキュメントやソースで確認してください。
+- **`iss` を正規化してから比較する。** 末尾のスラッシュの違いも「別の issuer」です。
+- **`aud` が配列のときに先頭だけを見る。** 配列のどこかに自分の `client_id` があるか、信頼していない値がないかを確認します。
+- **`nonce` をユーザーごと・アプリ全体で固定にする。** ログイン試行ごとに作り直します。
+- **`exp` を確認しない、または猶予を何時間もとる。** 猶予は数分以内にします。
+- **署名を検証しないまま、クレームを読んでログやデータベースに使う。**
+
+## まとめ
+
+- RP は ID トークンを必ず検証する。署名 → `iss` → `aud` → `exp` → `iat` → `nonce` →（要求したなら）`acr`・`auth_time` の順に確認すると分かりやすい。
+- `iss` は完全一致、`aud` は自分の `client_id` を含み信頼しない値を含まないこと。
+- `nonce` は推測できない値をログイン試行ごとに作り、サーバー側に保存して照合する。
+- `state`・`nonce`・PKCE は守るものが違う。3 つとも使うのが簡単で安全。
+
+## 次に読む
+
+- [Discovery と鍵のローテーション](../discovery/): 検証に使う issuer と公開鍵をどこから得るか
+- [Go の Web アプリに OpenID Connect でログインを組み込む](../../../guides/client/oidc-login-go/): `go-oidc` でこの検証を行う手順
+- [JWT の検証](../../jose/jwt-validation/): JWT 全般に共通する検証と攻撃
+- 学習用実装の全体: [`learn/oidc`](https://github.com/kyosu-1/authx/tree/main/learn/oidc)

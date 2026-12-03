@@ -1,0 +1,287 @@
+---
+title: JWT・JWS・JWK の基本
+description: JWT は「署名付きの JSON」で、暗号化はされていない。JWS Compact Serialization の構造、base64url、JOSE ヘッダとクレーム、JWK と JWK Set、署名アルゴリズムの選び方を、RFC 7515 の例を実際にデコードしながら解説する。
+sidebar:
+  order: 1
+specs: [rfc7515, rfc7516, rfc7517, rfc7518, rfc7519, rfc8037, rfc9864, rfc8725, rfc9068]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+**JWT**（JSON Web Token、「ジョット」と読む）は、「誰が・誰について・誰に向けて・いつまで有効な」情報なのかを JSON で書き、それに**署名**を付けて改ざんを検知できるようにしたものです。OAuth のアクセストークンや OpenID Connect の ID トークンなど、認証・認可のあちこちで使われています。
+
+JWT を安全に扱うには、その下にある **JWS**（署名の形式）・**JWK**（鍵の形式）・**JWA**（アルゴリズムの一覧）を知っておく必要があります。この記事では、仕様に載っている例を実際にデコードしながら、これらの関係を整理します。
+
+<Aside type="tip" title="この記事で分かること">
+- JWT・JWS・JWE・JWK・JWA がそれぞれ何を決めている仕様なのか
+- `xxxxx.yyyyy.zzzzz` という文字列の各部分に何が入っているか
+- **JWT は暗号化されていない**（誰でも中身を読める）ということ
+- JOSE ヘッダの `alg`・`kid`・`typ`・`crit` と、主なクレームの意味
+- JWK Set（JWKS）の形と、署名アルゴリズムの選び方
+</Aside>
+
+## JOSE: JWT を支える仕様のファミリー
+
+JWT まわりの仕様は、まとめて **JOSE**（JavaScript Object Signing and Encryption）と呼ばれます。役割は次のように分かれています。
+
+| 仕様 | 名前 | 決めていること |
+|---|---|---|
+| <Spec id="rfc7515" /> | JWS（JSON Web Signature） | JSON などのデータに**署名**（または MAC）を付ける形式 |
+| <Spec id="rfc7516" /> | JWE（JSON Web Encryption） | データを**暗号化**する形式 |
+| <Spec id="rfc7517" /> | JWK（JSON Web Key） | 公開鍵などの**鍵を JSON で表す**形式と、その集合（JWK Set） |
+| <Spec id="rfc7518" /> | JWA（JSON Web Algorithms） | `RS256`・`ES256` などの**アルゴリズム名**と、その使い方 |
+| <Spec id="rfc7519" /> | JWT（JSON Web Token） | `iss`・`exp` などの**クレーム**を JWS / JWE で運ぶ形式 |
+| <Spec id="rfc8037" /> | — | Ed25519 などの鍵（`OKP`）と EdDSA 署名を JOSE で使う方法 |
+| <Spec id="rfc9864" /> | — | アルゴリズム名を「完全指定」にする更新（`EdDSA` → `Ed25519` など） |
+| <Spec id="rfc8725" /> | JWT BCP | JWT を安全に使うためのベストプラクティス |
+
+関係を一言でいうと、**JWT は「クレームの JSON」を JWS で署名したもの（または JWE で暗号化したもの）** です。<Spec id="rfc7519" sec="1" /> は、JWT は常に JWS か JWE の **Compact Serialization** で表すと定めています。実際に使われている JWT のほとんどは JWS、つまり署名付きです。
+
+## 全体像: 誰が署名し、誰が検証するのか
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant I as 発行者<br/>(認可サーバー・IdP)
+    participant C as クライアント
+    participant V as 検証者<br/>(API・RP)
+
+    Note over I: 秘密鍵は手元から出さない
+    I->>I: クレームの JSON を作り<br/>秘密鍵で署名（JWS）
+    I-->>C: JWT を発行
+    C->>V: JWT を送る
+    V->>I: 公開鍵の一覧（JWK Set）を取得<br/>（キャッシュしておく）
+    Note over V: ヘッダの kid で鍵を選び<br/>署名とクレームを検証
+```
+
+発行者は**秘密鍵で署名**し、対応する**公開鍵を JWK Set として公開**します。検証者はその公開鍵で署名を確かめます。公開鍵は文字どおり誰に見られてもよいので、検証者が何台あっても秘密を配る必要がありません。
+
+## JWS Compact Serialization の構造
+
+JWT はピリオドで区切られた 3 つの部分からなる文字列です（<Spec id="rfc7515" sec="7.1" />）。
+
+```
+BASE64URL(UTF8(JWS Protected Header)) . BASE64URL(JWS Payload) . BASE64URL(JWS Signature)
+             ヘッダ                              ペイロード                  署名
+```
+
+| 部分 | 中身 | 例 |
+|---|---|---|
+| ヘッダ | 署名のアルゴリズムや鍵 ID などを書いた JSON（**JOSE ヘッダ**） | `{"alg":"ES256","kid":"k1"}` |
+| ペイロード | 署名の対象となるデータ。JWT ならクレームの JSON（**JWT Claims Set**） | `{"iss":"https://as.example","exp":...}` |
+| 署名 | 「ヘッダ.ペイロード」に対する署名（または MAC）のバイト列 | 64 バイトのバイナリなど |
+
+署名の対象（**JWS Signing Input**）は、**base64url でエンコードした後の文字列** `ヘッダ.ペイロード` そのものです（<Spec id="rfc7515" sec="2" />）。デコードした JSON を整形し直したものではありません。このおかげで、JSON の空白や並び順の違いに悩まされずに署名を検証できます。
+
+<Aside type="note" title="JWE は 5 つの部分からなる">
+暗号化された JWT（JWE）の Compact Serialization は、ピリオドで区切られた **5 つ**の部分からなります（<Spec id="rfc7516" sec="3.1" />）。部分の数で JWS と JWE を見分けられます（<Spec id="rfc7516" sec="9" />）。この記事と続く記事は、署名付きの JWT（JWS）を扱います。
+</Aside>
+
+### base64url
+
+各部分のエンコードに使う **base64url** は、普通の Base64 と少しだけ違います（<Spec id="rfc7515" sec="2" />）。
+
+| | 普通の Base64 | base64url（JOSE） |
+|---|---|---|
+| 62 番目・63 番目の文字 | `+` と `/` | `-` と `_`（URL にそのまま入れられる） |
+| 末尾のパディング `=` | 付ける | **付けない** |
+| 改行・空白 | 実装によっては入る | **入れない** |
+
+Go なら `base64.RawURLEncoding` がこれに当たります。標準の `base64.StdEncoding` や、パディング付きの `URLEncoding` でデコードすると失敗したり、不正な入力を受け入れてしまったりするので注意してください。
+
+## 実際にデコードしてみる（RFC 7515 Appendix A.3）
+
+<Spec id="rfc7515" sec="A.3" /> には、ES256（ECDSA P-256 + SHA-256）で署名した JWS の例が載っています。次の文字列です（見やすさのために改行しています）。
+
+```
+eyJhbGciOiJFUzI1NiJ9
+.
+eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ
+.
+DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q
+```
+
+これを分解すると、次のことが分かります。
+
+<Steps>
+
+1. **ヘッダ**を base64url デコードすると `{"alg":"ES256"}` という、ただの JSON です。
+
+2. **ペイロード**も、鍵がなくても誰でもデコードできます。
+
+   ```json
+   {"iss":"joe",
+    "exp":1300819380,
+    "http://example.com/is_root":true}
+   ```
+
+   実際には行末が CRLF（`\r\n`）になっていて、その改行や空白も含めたバイト列がそのまま署名の対象です。`exp` の `1300819380` は 1970 年 1 月 1 日からの秒数（**NumericDate**、<Spec id="rfc7519" sec="2" />）で、2011-03-22T18:43:00Z を表します。
+
+3. **署名**は 64 バイトです。ES256 の署名は、ASN.1 DER ではなく、ECDSA の R と S を 32 バイトずつ連結したものと決まっています（<Spec id="rfc7518" sec="3.4" />）。
+
+4. 署名の対象は、エンコードされたままの `eyJhbGciOiJFUzI1NiJ9.eyJpc3Mi...` です。<Spec id="rfc7515" sec="A.3" /> の公開鍵で検証すると、署名は正しいと確認できます。
+
+5. ただし、**JWT として受け入れてよいかは別問題**です。`exp` は 2011 年なので、いま検証すると期限切れで拒否しなければなりません（<Spec id="rfc7519" sec="4.1.4" />）。
+
+</Steps>
+
+学習用実装のテストで、この手順をそのままコードにしています。
+
+<GoCode file="learn/jose/decode_test.go" region="decode-a3" />
+
+## JWT は暗号化されていない
+
+上で見たとおり、署名付きの JWT のヘッダとペイロードは **base64url でエンコードしただけ**で、誰でも読めます。署名が保証するのは「**改ざんされていないこと**」と「**誰が作ったか**」であって、「**中身を隠すこと**」ではありません。
+
+- JWT にプライバシーに関わる情報が入るなら、意図しない相手に漏れないような対策を取らなければなりません（MUST、<Spec id="rfc7519" sec="12" />）。仕様は、暗号化した JWT を使う、TLS でしか送らない、そもそも載せない、といった方法を挙げています。いちばん簡単なのは「載せない」です。
+- パスワード、API キー、個人情報の詳細などを JWT のペイロードに入れてはいけません。トークンはログ・ブラウザの開発者ツール・エラーレポートなど、思わぬ場所に残ります。
+- 中身を隠したい場合は JWE を使います。署名と暗号化の両方が必要なら、通常は**署名してから暗号化**します（<Spec id="rfc7519" sec="11.2" />）。
+
+<Aside type="caution" title="クライアントはアクセストークンの中身を読まない">
+「誰でも読める」からといって、OAuth のクライアントがアクセストークンをデコードして中身に頼ってはいけません。<Spec id="rfc9068" sec="6" /> は、クライアントはアクセストークンの中身を調べてはならない（MUST NOT）と定めています。アクセストークンの形式は、認可サーバーとリソースサーバーの都合でいつでも変わりうるからです。
+</Aside>
+
+## JOSE ヘッダ
+
+ヘッダには、ペイロードの**扱い方**についての情報が入ります。主なパラメータは次のとおりです。
+
+| パラメータ | 意味 | ポイント | 根拠 |
+|---|---|---|---|
+| `alg` | 署名（MAC）のアルゴリズム | **必須**（MUST）。大文字小文字を区別する文字列 | <Spec id="rfc7515" sec="4.1.1" /> |
+| `kid` | 鍵の ID | 検証者が JWK Set から鍵を探すための**ヒント** | <Spec id="rfc7515" sec="4.1.4" /> |
+| `typ` | この JWS 全体のメディアタイプ | JWS の実装は無視し、アプリケーションが使う。`application/` は省略を推奨 | <Spec id="rfc7515" sec="4.1.9" /> |
+| `cty` | ペイロードのメディアタイプ | JWT の中に JWT を入れる（Nested JWT）ときに `JWT` を使う | <Spec id="rfc7515" sec="4.1.10" />・<Spec id="rfc7519" sec="5.2" /> |
+| `crit` | 「必ず理解しなければならない」拡張パラメータの一覧 | 理解できないものがあれば、その JWS は無効 | <Spec id="rfc7515" sec="4.1.11" /> |
+| `jku` | 公開鍵（JWK Set）の URL | 攻撃者が自由に書ける。**検証者は信用しない** | <Spec id="rfc7515" sec="4.1.2" /> |
+| `jwk` | 公開鍵そのもの | 同上 | <Spec id="rfc7515" sec="4.1.3" /> |
+| `x5u` | X.509 証明書の URL | 同上 | <Spec id="rfc7515" sec="4.1.5" /> |
+
+ヘッダは**署名を検証するまで信用できない**データです。特に `alg` と `kid` は「検証のやり方」を左右するのに、攻撃者が書き換えられます。検証者は「ヘッダの言うとおりにする」のではなく、「自分が許可したやり方に合っているかを確かめる」必要があります。具体的な攻撃と対策は [JWT を安全に検証する](../jwt-validation/) で扱います。
+
+<Aside type="note" title="typ は「種類の取り違え」を防ぐために使う">
+`typ` は、ID トークンとアクセストークンのように**形の似た別種の JWT を取り違えない**ための目印として使われます（明示的な型付け、<Spec id="rfc8725" sec="3.11" />）。たとえば JWT アクセストークンは `typ` に `application/at+jwt` というメディアタイプを入れなければならず、実際の値は `application/` を省いた `at+jwt` にすべきとされています（<Spec id="rfc9068" sec="2.1" />）。`typ` の値はメディアタイプなので大文字小文字を区別せず、`/` を含まない値は先頭に `application/` が付いているものとして扱わなければなりません（MUST、<Spec id="rfc7515" sec="4.1.9" />）。
+</Aside>
+
+## JWT のクレーム
+
+ペイロードの JSON のメンバー（`"iss": "..."` の 1 つ 1 つ）を**クレーム**と呼びます。<Spec id="rfc7519" sec="4.1" /> は、よく使うクレームを登録しています。
+
+| クレーム | 意味 | 値 | 根拠 |
+|---|---|---|---|
+| `iss` | 発行者（issuer） | 大文字小文字を区別する文字列 | <Spec id="rfc7519" sec="4.1.1" /> |
+| `sub` | 主体（subject）。誰についてのトークンか | 発行者の中で一意、または全体で一意 | <Spec id="rfc7519" sec="4.1.2" /> |
+| `aud` | 受け取り手（audience） | 文字列、または文字列の配列 | <Spec id="rfc7519" sec="4.1.3" /> |
+| `exp` | 有効期限 | NumericDate。**この時刻以降は受け入れてはならない** | <Spec id="rfc7519" sec="4.1.4" /> |
+| `nbf` | 有効になる時刻（not before） | NumericDate。この時刻より前は受け入れてはならない | <Spec id="rfc7519" sec="4.1.5" /> |
+| `iat` | 発行時刻（issued at） | NumericDate | <Spec id="rfc7519" sec="4.1.6" /> |
+| `jti` | トークンの一意な ID | 再送（リプレイ）の検知に使える | <Spec id="rfc7519" sec="4.1.7" /> |
+
+意外かもしれませんが、**RFC 7519 自身はどのクレームも必須にしていません**（<Spec id="rfc7519" sec="4.1" />）。どのクレームを必須にし、どう検証するかは、JWT を使う側の仕様（OpenID Connect の ID トークン、<Spec id="rfc9068" /> の JWT アクセストークンなど）が決めます。そのため「JWT ライブラリで検証した」だけでは、用途に必要なチェックがそろっているとは限りません。
+
+その一方で、検証側への要求は明確です。
+
+- `aud` があるのに自分がそこに含まれていなければ、拒否しなければなりません（MUST、<Spec id="rfc7519" sec="4.1.3" />）。
+- `exp` を過ぎていれば拒否しなければなりません（MUST）。時計のずれのために、通常は数分以内の小さな猶予（leeway）を設けてもかまいません（MAY、<Spec id="rfc7519" sec="4.1.4" />）。
+- 用途ごとの仕様に特別な定めがなければ、理解できないクレームは無視しなければなりません（MUST、<Spec id="rfc7519" sec="4" />）。
+
+## JWK と JWK Set
+
+**JWK** は、鍵を JSON で表す形式です（<Spec id="rfc7517" />）。発行者は、署名の検証に使う公開鍵を **JWK Set**（JWKS）として公開します。<Spec id="rfc7517" sec="A.1" /> の例は次のとおりです（`n` は長いので省略しています）。
+
+```json
+{"keys":
+  [
+    {"kty":"EC",
+     "crv":"P-256",
+     "x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+     "y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+     "use":"enc",
+     "kid":"1"},
+    {"kty":"RSA",
+     "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx...",
+     "e":"AQAB",
+     "alg":"RS256",
+     "kid":"2011-04-29"}
+  ]
+}
+```
+
+| メンバー | 意味 | 根拠 |
+|---|---|---|
+| `keys` | JWK の配列。JWK Set では必須（MUST） | <Spec id="rfc7517" sec="5" /> |
+| `kty` | 鍵の種類（`RSA`・`EC`・`OKP` など）。必須（MUST） | <Spec id="rfc7517" sec="4.1" /> |
+| `use` | 用途。`sig`（署名）か `enc`（暗号化） | <Spec id="rfc7517" sec="4.2" /> |
+| `alg` | この鍵で使うアルゴリズム。任意（OPTIONAL） | <Spec id="rfc7517" sec="4.4" /> |
+| `kid` | 鍵の ID。鍵の入れ替え（ローテーション）のときに、どの鍵かを選ぶのに使う | <Spec id="rfc7517" sec="4.5" /> |
+| `n`・`e` | RSA 公開鍵の値 | <Spec id="rfc7518" sec="6.3.1" /> |
+| `crv`・`x`・`y` | 楕円曲線の公開鍵の値 | <Spec id="rfc7518" sec="6.2.1" /> |
+
+この例の 1 つ目の鍵は `"use":"enc"`、つまり**暗号化用**なので、署名の検証に使ってはいけません。検証側は `kid` だけでなく `use` や `alg` も見て、鍵を選びます。
+
+JWK Set を読み込むときのポイントが 2 つあります。
+
+- 理解できない種類の鍵（未知の `kty` など）は無視すべき（SHOULD）です（<Spec id="rfc7517" sec="5" />）。発行者が新しい種類の鍵を JWK Set に追加しても、検証側が壊れないようにするためです。
+- 検証側は**公開鍵だけ**を受け取ります。秘密鍵のパラメータ（RSA や EC の `d` など）が入った JWK は、それ自体が事故です。秘密鍵は漏えいから守らなければなりません（MUST、<Spec id="rfc7517" sec="9.2" />）。
+
+学習用実装では、JWK を読み込むときに鍵として妥当かを確かめています。RSA は 2048 ビット以上（<Spec id="rfc7518" sec="3.3" />）、EC は点が曲線上にあることを確認します。
+
+<GoCode file="learn/jose/jwk.go" region="parse-jwk" />
+
+## 署名アルゴリズム（JWA）
+
+`alg` に入る名前は <Spec id="rfc7518" sec="3.1" /> などで定義されています。よく使うものを挙げます。
+
+| `alg` | 方式 | 鍵 | 実装要件 | 備考 |
+|---|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5 + SHA-256 | RSA（2048 ビット以上） | Recommended | 最も広く使われている。<Spec id="rfc9068" sec="2.1" /> は認可サーバーとリソースサーバーにサポートを必須としている |
+| `PS256` | RSASSA-PSS + SHA-256 | RSA（2048 ビット以上） | Optional | RS256 より新しい RSA 署名方式 |
+| `ES256` | ECDSA P-256 + SHA-256 | EC（P-256） | Recommended+ | 署名が小さい。署名は R と S を連結した 64 バイト |
+| `Ed25519` | EdDSA（Ed25519） | OKP（Ed25519） | Optional | <Spec id="rfc9864" sec="2.2" /> で定義された「完全指定」の名前 |
+| `EdDSA` | EdDSA（曲線は鍵で決まる） | OKP | Deprecated | <Spec id="rfc8037" sec="3.1" /> で定義。<Spec id="rfc9864" sec="4.1.2" /> で **Deprecated** に変更 |
+| `HS256` | HMAC + SHA-256 | 共通鍵（256 ビット以上） | Required | 発行者と検証者が同じ鍵を持つ |
+| `none` | 署名なし | なし | Optional | **既定で受け入れてはならない**（MUST NOT、<Spec id="rfc7518" sec="3.6" />） |
+
+実装要件の列は、`Ed25519`・`EdDSA` 以外は <Spec id="rfc7518" sec="3.1" /> の値です。「Recommended+」の `+` は、将来のバージョンで要件が強まる見込みであることを表します。
+
+学習用実装は、検証側で `RS256`・`PS256`・`ES256`・`Ed25519`（と互換のための `EdDSA`）に対応しています。それぞれ、仕様が決めたとおりのパラメータで標準ライブラリの検証関数を呼んでいます。
+
+<GoCode file="learn/jose/jws.go" region="algorithms" />
+
+### どれを選ぶか
+
+このサイトでは、**公開鍵方式（`ES256`・`RS256`・`PS256`・`Ed25519`）**をおすすめします。
+
+- **`HS256` などの MAC は、検証者にも同じ秘密の鍵を配る必要があります。** 鍵を持つ検証者は、誰でも「本物と区別のつかないトークン」を作れてしまいます（<Spec id="rfc7515" sec="10.5" />）。発行者と検証者が別のシステムなら、公開鍵方式を使います。<Spec id="rfc9068" sec="2.1" /> も、JWT アクセストークンには公開鍵方式を推奨（RECOMMENDED）しています。
+- **相手が何に対応しているかを確認します。** OAuth・OpenID Connect の世界では `RS256` がもっとも広く対応されています。新しく選べるなら `ES256` や `Ed25519` は鍵も署名も小さくて扱いやすい選択肢です。
+- **`Ed25519` と `EdDSA` は別の名前として扱われます。** <Spec id="rfc9864" /> は、`alg` だけでアルゴリズムが一意に決まるよう、曲線まで指定した `Ed25519` を定義し、曲線を鍵に任せる `EdDSA` を Deprecated（新しい導入では代わりのものを使うべき、<Spec id="rfc9864" sec="4.4" />）にしました。鍵の表し方は変わりません（<Spec id="rfc9864" sec="5" />）。ライブラリによっては両者を別のアルゴリズムとして扱うので、許可リストには相手が実際に使う名前を入れます。
+
+<Aside type="note" title="ES256 は最初から「完全指定」">
+<Spec id="rfc9864" /> が問題にしたのは、`EdDSA` のように**鍵によって中身が変わる**アルゴリズム名です。JOSE の `ES256` は「P-256 と SHA-256」まで決まっているので、もともと完全指定です（<Spec id="rfc9864" sec="2.1" />）。`RS256`・`PS256` などの RSA 署名は、鍵の長さが決まっていないため完全指定とみなすかどうか意見が分かれていますが、<Spec id="rfc9864" /> では更新の対象外とされ、そのまま使えます（<Spec id="rfc9864" sec="6.1" />）。
+</Aside>
+
+## よくある誤解
+
+- **「JWT だから安全」。** JWT は形式にすぎません。安全かどうかは、検証者が署名・アルゴリズム・`iss`・`aud`・`exp`・`typ` を正しく確かめるかで決まります。
+- **「JWT は暗号化されている」。** 署名付きの JWT は誰でも読めます。秘密を入れてはいけません。
+- **「ヘッダの `alg` を見て検証方法を決める」。** 検証方法は検証者が決め、ヘッダはそれに合っているかを確かめるだけです。逆にすると `alg: none` やアルゴリズム混同の攻撃が通ります。
+- **「デコードして整形した JSON に対して署名を検証する」。** 署名の対象は、エンコードされたままの `ヘッダ.ペイロード` です。
+- **「RFC 7519 が必須クレームを決めている」。** 何が必須かは、ID トークンや JWT アクセストークンなど、用途ごとの仕様が決めます。
+
+## まとめ
+
+- JWT は、クレームの JSON を JWS（署名）か JWE（暗号化）の Compact Serialization で表したもの。普段目にするのは JWS で、`ヘッダ.ペイロード.署名` の 3 つの部分からなる。
+- 各部分は base64url（`-` と `_`、パディングなし）でエンコードされているだけで、**誰でも読める**。署名は改ざんの検知と発行者の確認のためにある。
+- ヘッダの `alg`・`kid` は攻撃者が書き換えられる。検証者は自分で決めたアルゴリズムと鍵に合っているかを確かめる。
+- どのクレームが必須かは用途ごとの仕様が決める。
+- 公開鍵は JWK Set で配布する。署名アルゴリズムは公開鍵方式を選び、`none` は受け入れない。
+
+## 次に読む
+
+- [JWT を安全に検証する](../jwt-validation/): 検証の手順と、`alg: none`・アルゴリズム混同・`kid` / `jku` 注入などの攻撃
+- [JWT アクセストークン（RFC 9068）](../jwt-access-token/): アクセストークンとしての JWT と、ID トークンとの取り違え
+- [ID トークンの検証](../../oidc/id-token/): OpenID Connect の ID トークンを RP がどう検証するか
+- 学習用実装の全体: [`learn/jose`](https://github.com/kyosu-1/authx/tree/main/learn/jose)

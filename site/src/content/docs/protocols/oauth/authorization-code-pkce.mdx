@@ -226,7 +226,7 @@ PKCE があれば、認可コードは**それを要求したブラウザのセ�
 
 | 仕組み | 照合する場所 | 主に防ぐもの | 要否 |
 |---|---|---|---|
-| `state` | クライアント（コールバック時） | CSRF（攻撃者のコードを被害者に踏ませる） | PKCE 対応を確認できない場合は必須（<Spec id="rfc9700" sec="2.1" />） |
+| `state` | クライアント（コールバック時） | CSRF（攻撃者のコードを被害者に踏ませる） | PKCE 対応を確認できず、OpenID Connect の `nonce` も使わない場合は必須（<Spec id="rfc9700" sec="2.1" />） |
 | PKCE | 認可サーバー（トークン交換時） | 認可コードの横取り・注入。CSRF も防げる | public client は必須、confidential client も推奨 |
 | `iss` | クライアント（コールバック時） | ミックスアップ攻撃 | 複数の認可サーバーと連携するなら対策必須 |
 
@@ -250,4 +250,6 @@ PKCE があれば、認可コードは**それを要求したブラウザのセ�
 ## 次に読む
 
 - 実際に Go の Web アプリへ組み込む手順: [Go の Web アプリに認可コードフロー + PKCE を組み込む](../../../guides/client/oauth-webapp-go/)
+- 受け取ったトークンの扱い: [アクセストークンとリフレッシュトークン](../tokens/)
+- 攻撃と対策の一覧: [Security BCP（RFC 9700）と OAuth 2.1](../security-bcp/)
 - 学習用実装の全体: [`learn/oauth`](https://github.com/kyosu-1/authx/tree/main/learn/oauth)

@@ -140,7 +140,8 @@ func (a *App) Callback(w http.ResponseWriter, r *http.Request) {
 
 	q := r.URL.Query()
 	// 2. iss の検証（RFC 9207）。x/oauth2 はこれを行わないのでアプリ側で確認する
-	if a.Issuer != "" && q.Get("iss") != a.Issuer {
+	// iss が複数付いていたら、どれを信じるべきか分からないので拒否する
+	if a.Issuer != "" && (len(q["iss"]) != 1 || q.Get("iss") != a.Issuer) {
 		http.Error(w, "issuer mismatch", http.StatusBadRequest)
 		return
 	}

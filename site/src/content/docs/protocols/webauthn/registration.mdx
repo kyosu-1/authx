@@ -1,0 +1,362 @@
+---
+title: 登録（クレデンシャルの作成）
+description: navigator.credentials.create() に渡すオプションの意味、認証器が返す attestationObject と authenticator data の中身、そして WebAuthn Level 3 §7.1 が RP に求める検証手順を、29 の手順すべてについて理由と一緒に解説する。
+sidebar:
+  order: 2
+specs: [webauthn, rfc8949, rfc9052, rfc9053, rfc8812, rfc9864]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+**登録**（registration ceremony）は、ユーザーの認証器に新しい鍵ペアを作らせ、その公開鍵を RP（サイト）のアカウントに結びつける手続きです。ここで受け取った公開鍵が、以後のログインで署名を検証する唯一の根拠になります。登録の検証が甘いと、攻撃者の鍵を被害者のアカウントに登録されたり、被害者の鍵を攻撃者のアカウントに登録されたりします。
+
+WebAuthn Level 3 は、RP がしなければならない検証を §7.1 に 29 の手順として定めています（<Spec id="webauthn" sec="7.1" anchor="sctn-registering-a-new-credential" />）。この記事では、オプションの組み立てから検証の全手順までを順に読みます。
+
+<Aside type="tip" title="この記事で分かること">
+- `navigator.credentials.create()` に渡す各オプションの意味と、推奨される値
+- 認証器が返す `clientDataJSON` と `attestationObject` の中身（authenticator data のバイト配置、COSE 形式の公開鍵）
+- §7.1 の 29 の検証手順が、それぞれ何を防いでいるのか
+- アテステーション（認証器の機種の証明）は必要か
+</Aside>
+
+WebAuthn の全体像は [WebAuthn・パスキー・FIDO2 の関係](../overview/) で説明しています。
+
+## 全体の流れ
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as ユーザー
+    participant B as ブラウザ
+    participant A as 認証器
+    participant S as RP のサーバー
+
+    B->>S: 登録を開始（ユーザー名など）
+    Note over S: challenge（乱数）と user.id を生成し<br/>セッションに保存
+    S-->>B: PublicKeyCredentialCreationOptions
+    B->>B: navigator.credentials.create({ publicKey })
+    Note over B: 呼び出し元のオリジンと RP ID を確認し<br/>clientDataJSON を組み立てる
+    B->>A: 鍵ペアの作成を依頼（RP ID、SHA-256(clientDataJSON) など）
+    A->>U: 存在確認・ユーザー検証（タッチ、指紋、PIN など）
+    U->>A: 承認
+    Note over A: RP ID 専用の鍵ペアを作り<br/>authenticator data とアテステーションを作る
+    A-->>B: attestationObject
+    B->>S: clientDataJSON + attestationObject（+ transports）
+    Note over S: §7.1 の手順で検証し<br/>公開鍵などをクレデンシャルレコードとして保存
+    S-->>B: 登録完了
+```
+
+## 1. オプションを組み立てる
+
+RP のサーバーは、まず `navigator.credentials.create()` に渡すオプション（`PublicKeyCredentialCreationOptions`、<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />）を作ります。JSON にすると、例えば次のようになります（バイナリの値は base64url で表しています）。
+
+```json
+{
+  "publicKey": {
+    "rp": { "id": "example.com", "name": "Example" },
+    "user": {
+      "id": "WkY99f_z3iw_5io4Ny9tOLBzt44vqxHVCxGsE0BOP7nw3aZ3b_WLDmOL7WQA2jCwl-uYuxjRtWyXkwgJX-ltqA",
+      "name": "alice",
+      "displayName": "Alice"
+    },
+    "challenge": "MyAsKMa342PpIZntRK9DZ7XF2a0OUO5GzZm0QBa2uJ0",
+    "pubKeyCredParams": [
+      { "type": "public-key", "alg": -8 },
+      { "type": "public-key", "alg": -7 },
+      { "type": "public-key", "alg": -257 }
+    ],
+    "timeout": 600000,
+    "excludeCredentials": [],
+    "authenticatorSelection": {
+      "residentKey": "required",
+      "requireResidentKey": true,
+      "userVerification": "preferred"
+    },
+    "attestation": "none"
+  }
+}
+```
+
+| メンバー | 意味 | 仕様が求めること |
+|---|---|---|
+| `challenge` | 認証器が署名に含める乱数。応答がこの登録のために作られたことを示す | サーバーなど信頼できる環境で乱数として生成しなければならない（MUST）。推測できないだけのエントロピーが必要で（MUST）、16 バイト以上にすべき（SHOULD）。応答の値と一致しなければならない（MUST）（<Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" />） |
+| `rp.id` | RP ID。クレデンシャルのスコープになるドメイン | 省略するとページのホスト名。親ドメインも指定できる（[RP ID のルール](../overview/#rp-id-のルール)） |
+| `rp.name` | RP の表示名 | 非推奨（deprecated）だが、互換性のため必須のメンバー。RP ID と同じ値にしてもよい（MAY）（<Spec id="webauthn" anchor="dom-publickeycredentialentity-name">§5.4.1 name</Spec>） |
+| `user.id` | **ユーザーハンドル**。認証器に保存され、パスキーでのログイン時に返ってくる | 最大 64 バイト。空であってはならない（MUST NOT）。ユーザー名やメールアドレスなどの個人を特定できる情報を含めてはならない（MUST NOT）。認証・認可の判断は `name` や `displayName` ではなくこの値で行わなければならない（MUST）（<Spec id="webauthn" sec="5.4.3" anchor="dictionary-user-credential-params" />） |
+| `user.name` / `user.displayName` | パスキーの選択画面に表示される名前 | 表示専用 |
+| `pubKeyCredParams` | 受け入れる署名アルゴリズム（好ましい順） | 幅広い認証器に対応したいなら、少なくとも -8（EdDSA）、-7（ES256）、-257（RS256）を含めるべき（SHOULD）（<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />） |
+| `excludeCredentials` | そのユーザーの登録済みクレデンシャル | 同じ認証器に二重に作らないよう、既存のものを列挙すべき（SHOULD）（同節） |
+| `authenticatorSelection.residentKey` | discoverable credential（パスキー）を作るか | `required` なら、作れない場合にクライアントはエラーを返さなければならない（MUST）（<Spec id="webauthn" sec="5.4.6" anchor="enum-residentKeyRequirement" />） |
+| `authenticatorSelection.userVerification` | ユーザー検証（PIN・生体など）を求めるか | `required` / `preferred`（既定）/ `discouraged`（<Spec id="webauthn" sec="5.8.6" anchor="enum-userVerificationRequirement" />） |
+| `attestation` | 認証器の機種の証明（アテステーション）がほしいか | 既定は `none`（<Spec id="webauthn" sec="5.4.7" anchor="enum-attestation-convey" />）。後述 |
+| `timeout` | 待ち時間（ミリ秒） | ヒントにすぎず、クライアントが上書きしてもよい（MAY） |
+
+### user.id を個人情報にしてはいけない理由
+
+ユーザーハンドルは、認証器がユーザー検証をする前に明かしてもよい値とされています。そのため仕様は、メールアドレスやユーザー名を入れてはならず（MUST NOT）、それらの**ハッシュ値も**、RP だけが知るソルトを使わない限り入れてはならない（MUST NOT）としています（<Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" />）。ハッシュでは、推測できる入力を総当たりで確かめられてしまうからです。仕様は **64 バイトのランダム値**にしてアカウントに保存することを推奨（RECOMMENDED）しています。
+
+また、ユーザーハンドルは全アカウントで同じ値にすべきではありません（SHOULD NOT）。常に discoverable credential を作る認証器があり、ユーザーハンドルが固定値だと、そうした認証器を同じ RP の複数のアカウントで使えなくなるためです（<Spec id="webauthn" sec="5.4.3" anchor="dictionary-user-credential-params" />）。
+
+### アルゴリズムの番号について
+
+`alg` の値は IANA の COSE Algorithms レジストリの番号です（<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />）。-257（RS256）は <Spec id="rfc8812" sec="2" /> で WebAuthn のために登録されたものです。
+
+<Aside type="note" title="RFC 9864 の「完全指定」アルゴリズムとのずれ">
+<Spec id="rfc9864" /> は、曲線まで 1 つに決まる「完全指定」の識別子（-9 ESP256、-19 Ed25519 など）を定義し、従来の -7（ES256）や -8（EdDSA）を IANA レジストリ上で「Deprecated」にしました。ところが WebAuthn Level 3 は、`pubKeyCredParams` に -9・-51・-52・-19 を含めることを**推奨しない**（NOT RECOMMENDED）としています（<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />）。WebAuthn の中では -7 は P-256 に、-8 は Ed25519 に限定されている（<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />）ので意味は同じで、新しい識別子に対応していない実装が多いためです。WebAuthn では従来の -7・-8・-257 を使ってください。
+</Aside>
+
+## 2. 応答の中身
+
+`create()` が返す `PublicKeyCredential` の `response`（`AuthenticatorAttestationResponse`）には、主に 2 つのバイト列が入っています。
+
+```mermaid
+flowchart TB
+    R["AuthenticatorAttestationResponse"]
+    R --> CD["clientDataJSON<br/>（ブラウザが作る JSON）"]
+    R --> AO["attestationObject<br/>（認証器が作る CBOR）"]
+    AO --> FMT["fmt: アテステーション形式（例: none, packed）"]
+    AO --> ATT["attStmt: アテステーションステートメント"]
+    AO --> AD["authData: authenticator data"]
+    AD --> H["rpIdHash / flags / signCount"]
+    AD --> ACD["attestedCredentialData<br/>（aaguid, credentialId, 公開鍵）"]
+```
+
+### clientDataJSON
+
+ブラウザが組み立てる JSON です（<Spec id="webauthn" sec="5.8.1" anchor="dictionary-client-data" />）。認証器はこの **SHA-256 ハッシュ**を含めて署名するので、ブラウザが見た値を RP があとから確かめられます。
+
+```json
+{"type":"webauthn.create","challenge":"MyAsKMa342PpIZntRK9DZ7XF2a0OUO5GzZm0QBa2uJ0","origin":"https://example.com","crossOrigin":false}
+```
+
+<GoCode file="learn/webauthn/clientdata.go" region="client-data" />
+
+ページの JavaScript ではなく**ブラウザ自身**が `origin` を書き込むことが重要です。偽サイトのページが何をしても、`origin` には偽サイトのオリジンが入ります。
+
+### attestationObject と CBOR
+
+`attestationObject` は **CBOR**（<Spec id="rfc8949" />）で符号化された map です。CBOR は「バイナリ版の JSON」のような形式で、先頭 1 バイトの上位 3 ビットが型（major type）、下位 5 ビットが長さや値を表します。
+
+```
+{ "fmt": "none", "attStmt": {}, "authData": h'49960de5...' }
+```
+
+WebAuthn で使う CBOR は、すべて **CTAP2 canonical CBOR**（整数と長さは最短の形、不定長は使わない、map のキーは決まった順に並べる）で符号化しなければなりません（MUST）。デコーダはこの形でない CBOR や重複したキーを拒否すべき（SHOULD）とされています（<Spec id="webauthn" sec="2.4" anchor="sctn-conforming-all-classes" />）。学習用実装のデコーダは、これらをすべて拒否します。
+
+<GoCode file="learn/webauthn/cbor.go" region="cbor-head" />
+
+<GoCode file="learn/webauthn/cbor.go" region="cbor-map" />
+
+### authenticator data のバイト配置
+
+`authData` は CBOR ではなく、決まった配置のバイト列です（<Spec id="webauthn" sec="6.1" anchor="sctn-authenticator-data" />）。
+
+| 位置 | 長さ | 名前 | 内容 |
+|---|---|---|---|
+| 0 | 32 | `rpIdHash` | RP ID の SHA-256 |
+| 32 | 1 | `flags` | ビット 0: UP、2: UV、3: BE、4: BS、6: AT、7: ED（1 と 5 は予約） |
+| 33 | 4 | `signCount` | 署名カウンタ（ビッグエンディアンの 32 ビット符号なし整数） |
+| 37 | 可変 | `attestedCredentialData` | AT フラグが立っているときだけ |
+| … | 可変 | `extensions` | ED フラグが立っているときだけ（CBOR の map） |
+
+`attestedCredentialData` の中身は次のとおりです（<Spec id="webauthn" sec="6.5.1" anchor="sctn-attested-credential-data" />）。
+
+| 長さ | 名前 | 内容 |
+|---|---|---|
+| 16 | `aaguid` | 認証器の機種（またはパスキーの提供元）を表す ID |
+| 2 | `credentialIdLength` | credential ID の長さ（ビッグエンディアン）。1023 以下でなければならない（MUST） |
+| L | `credentialId` | credential ID |
+| 可変 | `credentialPublicKey` | COSE_Key 形式の公開鍵（CBOR） |
+
+公開鍵の長さはどこにも書かれていません。CBOR を 1 項目読み、消費したバイト数で終わりを知ります。
+
+<GoCode file="learn/webauthn/authdata.go" region="parse-authdata" />
+
+### COSE_Key 形式の公開鍵
+
+公開鍵は COSE_Key（<Spec id="rfc9052" sec="7" />）という CBOR の map で表されます。仕様に載っている ES256 の公開鍵の例は次のとおりです（<Spec id="webauthn" sec="6.5.1.1" anchor="sctn-encoded-credPubKey-examples" />）。
+
+```
+{
+   1:   2,  ; kty: EC2（楕円曲線）
+   3:  -7,  ; alg: ES256
+  -1:   1,  ; crv: P-256
+  -2:   x,  ; x 座標（32 バイト）
+  -3:   y   ; y 座標（32 バイト）
+}
+```
+
+`credentialPublicKey` は `alg` を必ず含み（MUST）、それ以外の OPTIONAL なパラメータを含んではなりません（MUST NOT）（<Spec id="webauthn" sec="6.5.1" anchor="sctn-attested-credential-data" />）。また、ES256 の鍵は crv が 1（P-256）でなければならず、圧縮形式の点を使ってはならない（MUST NOT）、EdDSA の鍵は crv が 6（Ed25519）でなければならない、といった追加の制約があります（<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />）。同節は、受け取った点が実際に曲線上にあるかを確かめるべきだと注意しています。
+
+<GoCode file="learn/webauthn/cose.go" region="cose-ec2" />
+
+## 3. RP の検証手順（§7.1）
+
+ここからが本題です。RP は次の手順で応答を検証しなければなりません（<Spec id="webauthn" sec="7.1" anchor="sctn-registering-a-new-credential" />）。手順 1〜4 はブラウザ側の JavaScript で行う部分、5 以降がサーバー側の検証です。
+
+### 手順 1〜4: ブラウザでの呼び出し
+
+| 手順 | 内容 |
+|---|---|
+| 1 | `options` を組み立てる（上の「オプション」） |
+| 2 | `navigator.credentials.create(options)` を呼ぶ。失敗したらユーザーに分かるエラーを出す |
+| 3 | `response` が `AuthenticatorAttestationResponse` でなければ中止する |
+| 4 | `getClientExtensionResults()` で拡張の結果を得る |
+
+### 手順 5〜11: clientDataJSON の検証
+
+| 手順 | 確かめること | 防いでいること |
+|---|---|---|
+| 5 | `clientDataJSON` を UTF-8 としてデコードする（先頭の BOM は取り除く） | — |
+| 6 | JSON として解析する | — |
+| 7 | `type` が `"webauthn.create"` | 認証（`webauthn.get`）の応答を登録に流用されること |
+| 8 | `challenge` が、このセレモニーで発行した challenge の base64url と一致 | 古い応答の再送（リプレイ） |
+| 9 | `origin` が RP の想定するオリジン（<Spec id="webauthn" sec="13.4.9" anchor="sctn-validating-origin" />） | 偽サイトや想定外のサブドメインで作られたクレデンシャル |
+| 10 | `crossOrigin` が `true` なら、RP が「他オリジンの iframe 内での実行」を想定している | 想定外の埋め込み |
+| 11 | `topOrigin` があれば、(11.1) iframe 内での実行を想定していて、(11.2) `topOrigin` が埋め込みを許す親ページのオリジンである | 想定外のサイトへの埋め込み |
+
+<GoCode file="learn/webauthn/clientdata.go" region="verify-client-data" />
+
+<Aside type="caution" title="origin は完全一致で比べる">
+§13.4.9 は、想定外の `origin` を受け入れてはならない（MUST NOT）とし、1 つのオリジンだけで提供するアプリなら完全一致を要求すべき（SHOULD）としています。前方一致や「`example.com` を含むか」のような比較では、`https://example.com.evil.test` を通してしまいます。
+</Aside>
+
+### 手順 12〜19: authenticator data の検証
+
+| 手順 | 確かめること | 防いでいること・理由 |
+|---|---|---|
+| 12 | `clientDataJSON` の SHA-256 を計算する（アテステーション署名の検証で使う） | — |
+| 13 | `attestationObject` を CBOR デコードして `fmt`・`authData`・`attStmt` を得る | — |
+| 14 | `rpIdHash` が「RP が想定する RP ID」の SHA-256 と一致 | 別の RP ID 用に作られたクレデンシャルの持ち込み |
+| 15 | `options.mediation` が `conditional` でなければ、UP フラグが立っている | ユーザーの関与なしに作られたクレデンシャル |
+| 16 | RP がこの登録でユーザー検証を必須とするなら、UV フラグが立っている | ユーザー検証をしていない登録 |
+| 17 | BE が 0 なら BS も 0 | 許されない組み合わせ（<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" />） |
+| 18 | BE を UX やポリシーに使うなら評価する | — |
+| 19 | BS を UX やポリシーに使うなら評価する | — |
+
+手順 15 の例外は、L3 で追加された **conditional create**（パスワードでログインした直後などに、ユーザーの操作を待たずにパスキーを自動作成する機能）のためです。クライアントがこの機能に対応しているかは `getClientCapabilities()` の `conditionalCreate` で確かめます（<Spec id="webauthn" sec="5.1.3" anchor="sctn-createCredential" />）。
+
+### 手順 20: アルゴリズムの確認
+
+| 手順 | 確かめること |
+|---|---|
+| 20 | 公開鍵の `alg` が、`pubKeyCredParams` に並べたアルゴリズムのどれかと一致する |
+
+### 手順 21〜24: アテステーションの検証
+
+| 手順 | 内容 |
+|---|---|
+| 21 | `fmt` を、対応しているアテステーション形式の識別子と大文字小文字を区別して照合する |
+| 22 | その形式の検証手順（§8）で `attStmt` を検証する |
+| 23 | 検証できたら、その形式・種類で受け入れるトラストアンカー（ルート証明書）を得る。例: FIDO Metadata Service から `aaguid` で探す |
+| 24 | 信頼できるか判断する。アテステーションなし（None）なら、それが RP のポリシーで許されるか。Self なら、それが許されるか。それ以外なら、証明書チェーンが受け入れるルート証明書までつながるか。信頼できない場合は登録を失敗させるべき（SHOULD） |
+
+詳しくは後述の「アテステーション」で説明します。
+
+### 手順 25〜26: credential ID の確認
+
+| 手順 | 確かめること | 強さ |
+|---|---|---|
+| 25 | `credentialId` が 1023 バイト以下 | 超えていたら失敗させるべき（SHOULD） |
+| 26 | `credentialId` がまだどのユーザーにも登録されていない | 登録済みなら失敗させるべき（SHOULD） |
+
+手順 26 には具体的な攻撃が想定されています。仕様の注記によると、Self 以外のアテステーションでは「登録時に秘密鍵を持っていること」の自己署名による証明がありません。攻撃者が何らかの方法で被害者の credential ID と公開鍵を手に入れ、それを**自分のアカウントに**登録できたとします。RP がそれを受け入れて被害者の既存の登録を置き換えてしまうと、被害者が次にパスキーでログインしたとき、**攻撃者のアカウントにログインさせられ**ます。被害者がそのまま保存したデータは攻撃者に読まれます。
+
+<Aside type="caution" title="ライブラリが確かめてくれるとは限らない">
+手順 26 はデータベース全体を見ないと確かめられないので、ライブラリではなくアプリの責任になることが多い手順です。例えば go-webauthn（v0.18.2）はこの確認をしません。credential ID の列に一意制約を付けておくのが確実です（[Go のガイド](../../../guides/client/passkey-go/)を参照）。
+</Aside>
+
+### 手順 27〜29: レコードの保存
+
+| 手順 | 内容 |
+|---|---|
+| 27 | **クレデンシャルレコード**を作る。必須の項目: `type`、`id`（credential ID）、`publicKey`、`signCount`、`uvInitialized`（UV フラグの値）、`transports`（`getTransports()` の値）、`backupEligible`（BE）、`backupState`（BS）。OPTIONAL: `attestationObject`、`attestationClientDataJSON`、`rpId` |
+| 28 | 拡張の出力を処理する。頼んでいない拡張の出力が来ることも、頼んだ拡張が無視されることもあるので、RP はどちらにも備えなければならない（MUST） |
+| 29 | 以上がすべて成功したら、`pkOptions.user` が示すアカウントにレコードを保存する |
+
+学習用実装では、手順 5〜28 を 1 つの関数にまとめています。コメントの手順番号が仕様の番号です。
+
+<GoCode file="learn/webauthn/registration.go" region="verify-registration" />
+
+<GoCode file="learn/webauthn/registration.go" region="credential-record" />
+
+## アテステーション
+
+**アテステーション**（attestation）は、「この公開鍵は、この機種の認証器の中で作られた」という証明です（<Spec id="webauthn" sec="6.5" anchor="sctn-attestation" />）。認証器メーカーが埋め込んだアテステーション用の鍵で、新しい公開鍵を含む authenticator data に署名します。
+
+### 種類と形式
+
+アテステーションの**種類**（<Spec id="webauthn" sec="6.5.3" anchor="sctn-attestation-types" />）:
+
+| 種類 | 署名に使う鍵 | 分かること |
+|---|---|---|
+| Basic | 同じ機種（バッチ）で共有するアテステーション鍵 | 認証器の機種 |
+| Self | 作ったばかりのクレデンシャルの秘密鍵そのもの | その公開鍵に対応する秘密鍵で署名されたことだけ。機種は分からない |
+| AttCA | TPM などが Attestation CA から得た鍵 | 認証器の機種 |
+| AnonCA | 匿名化 CA がクレデンシャルごとに発行する鍵 | 認証器の機種（個体は追跡できない） |
+| None | — | 何も分からない |
+
+アテステーションの**形式**（`fmt`）は §8 に定義されています（<Spec id="webauthn" sec="8" anchor="sctn-defined-attestation-formats" />）: `packed`、`tpm`、`android-key`、`android-safetynet`、`fido-u2f`、`none`、`apple`、`compound`。
+
+形式 `packed` の検証手順（<Spec id="webauthn" sec="8.2" anchor="sctn-packed-attestation" />）を、学習用実装で示します。`x5c`（証明書チェーン）があれば証明書の鍵で、なければ（Self）クレデンシャルの公開鍵で署名を検証します。
+
+<GoCode file="learn/webauthn/attestation.go" region="verify-packed" />
+
+### アテステーションは必要か
+
+`attestation` の既定値は `none` です。この場合、認証器が Self 以外のアテステーションを作っても、**クライアントがそれを None に置き換えます**（<Spec id="webauthn" sec="5.4.7" anchor="enum-attestation-convey" />）。多くの一般向けサービスでは `none` のままで構いません。
+
+なお Level 3 では、`none` のときにクライアントが置き換えるのは `fmt` と `attStmt` だけで、authenticator data の中の `aaguid` はそのまま残ります（<Spec id="webauthn" sec="5.1.3" anchor="sctn-createCredential" />）。ただしアテステーションの署名がないので、`aaguid` は認証器の自己申告にすぎません。このサイトでは、「どのパスワードマネージャーで作ったパスキーか」を表示する程度の用途にとどめ、セキュリティ上の判断には使わないことをおすすめします。
+
+アテステーションが役立つのは、「特定の機種のセキュリティキーだけを使わせたい」「FIPS 認定の認証器に限りたい」といった、**認証器の機種がポリシーに関わる**場合です。社内向けで個体まで特定したい場合のために、`enterprise` という値もあります。ユーザーエージェントは、設定で許可された RP ID でない限り、enterprise アテステーションを提供してはなりません（MUST NOT）（同節）。
+
+アテステーションを要求する場合は、次のことを理解しておいてください。
+
+- **トラストアンカーの管理が要る**: 手順 23 のルート証明書を、FIDO Metadata Service などから取得して最新に保つ必要があります
+- **登録時の中間者攻撃は防げない**: 仕様は、アテステーションだけでは「ユーザーが意図した認証器が作ったものか、中間者が作ったものか」を確かめられないと注意しています（<Spec id="webauthn" sec="13.4.4" anchor="sctn-attestation-limitations" />、非規範的）
+- **プライバシーへの影響**: アテステーション証明書は利用者の追跡に使われうるので、Basic アテステーションでは同じ証明書を多数の個体で共有します。仕様は、FIDO UAF の要件（10 万台以上で共有）を目安として挙げています（<Spec id="webauthn" sec="14.4.1" anchor="sctn-attestation-privacy" />）
+
+<Aside type="note" title="同期パスキーとアテステーション">
+同期パスキーでは、秘密鍵が複数の端末に複製されます。「この機種の、この安全な領域の中で作られた」というアテステーションの前提とは相性がよくないため、`attestation: "none"` で運用するのが一般的です。高い保証が必要な場面では、BE = 0 のクレデンシャルに限ることも検討します（[概要の記事](../overview/#同期パスキーとデバイス固定のパスキー)を参照）。
+</Aside>
+
+## 攻撃と対策
+
+| 攻撃 | 何が起きるか | 防ぐ手順 |
+|---|---|---|
+| フィッシングサイトでの登録 | 偽サイトのオリジンで作られた応答を本物のサイトに送り込む | 手順 9（origin）、14（rpIdHash） |
+| リプレイ | 以前の登録応答を再送する | 手順 8（challenge）と、challenge を 1 回で捨てること |
+| 登録応答の取り違え | 認証の応答を登録として送る | 手順 7（type） |
+| 他人のクレデンシャル ID の登録 | 被害者を攻撃者のアカウントにログインさせる | 手順 26 |
+| 改ざんされた公開鍵 | 曲線上にない点などで署名検証を欺く | 手順 20 と COSE_Key の厳格な検証 |
+| user.id からの情報漏えい | 認証器からユーザーハンドルを読まれ、メールアドレスなどが分かる | user.id を 64 バイトの乱数にする |
+
+## よくある間違い
+
+| 間違い | 正しくは |
+|---|---|
+| challenge をクライアントで作る、または固定値にする | サーバーで毎回乱数を生成し、サーバー側に保存する（<Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" />） |
+| challenge を検証後も捨てない | 1 回使ったら削除する |
+| `user.id` にユーザー名やメールアドレス（そのハッシュ）を入れる | 64 バイトの乱数にする |
+| `origin` を部分一致で比べる | 想定するオリジンのリストと完全一致で比べる |
+| credential ID の重複を確かめない | 一意制約を付け、登録済みなら失敗させる |
+| BE・BS・transports を保存しない | クレデンシャルレコードに保存する（BE/BS の最新値の保存は推奨、transports は手順 27 の項目） |
+| `excludeCredentials` を空にする | そのユーザーの既存のクレデンシャルを並べる |
+
+## まとめ
+
+- オプションでは、challenge をサーバーで生成・保存し、`user.id` は 64 バイトの乱数にする
+- 応答は `clientDataJSON`（ブラウザが作る JSON）と `attestationObject`（認証器が作る CBOR）の 2 つ
+- §7.1 の検証の要は、type・challenge・origin・rpIdHash・UP/UV・alg・credential ID の重複
+- アテステーションは既定の `none` で十分なことが多い。要求するならトラストアンカーの管理が要る
+- 保存するレコードには、公開鍵だけでなく signCount・uvInitialized・transports・BE・BS も含める
+
+## 次に読む
+
+- [認証（アサーションの検証）](../authentication/): 保存したレコードを使ったログインの検証
+- [Go の Web アプリにパスキーを組み込む](../../../guides/client/passkey-go/): go-webauthn での実装と、アプリが担う部分
+- [WebAuthn・パスキー・FIDO2 の関係](../overview/): RP ID、UP/UV、BE/BS の基本

@@ -1,0 +1,279 @@
+---
+title: Go の Web アプリにパスキーを組み込む
+description: github.com/go-webauthn/webauthn を使って、Go の Web アプリにパスキー（discoverable credential）でのサインアップ・ログインと、ユーザー名欄の自動入力（conditional UI）を組み込む手順。ライブラリがやってくれないことに焦点を当てる。
+sidebar:
+  order: 6
+specs: [webauthn]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+このガイドでは、Go の Web アプリに**パスキーでのサインアップとログイン**を組み込みます。ユーザー名を入力しなくてもログインでき、ユーザー名欄の自動入力候補にもパスキーが出るようにします。ライブラリには [`github.com/go-webauthn/webauthn`](https://pkg.go.dev/github.com/go-webauthn/webauthn)（v0.18.2）を使い、ブラウザ側は素の JavaScript で書きます。
+
+仕組みそのものは [登録（クレデンシャルの作成）](../../../protocols/webauthn/registration/) と [認証（アサーションの検証）](../../../protocols/webauthn/authentication/) で解説しています。このページは「何をどの順に書けばよいか」に絞ります。
+
+## 完成形
+
+<FileTree>
+- practice/webauthn/passkey/
+  - passkey.go 設定・ユーザーとクレデンシャルの保存・登録とログインのハンドラ
+  - passkey_test.go ソフトウェア認証器を使ったフロー全体と攻撃シナリオのテスト
+  - static/
+    - index.html ログイン画面（`autocomplete="username webauthn"` の入力欄）
+    - passkey.js `navigator.credentials` を呼ぶ JavaScript
+</FileTree>
+
+コード全体は [practice/webauthn/passkey](https://github.com/kyosu-1/authx/tree/main/practice/webauthn/passkey) にあります。テストでは、ブラウザと認証器の代わりに [learn/webauthn/webauthntest](https://github.com/kyosu-1/authx/tree/main/learn/webauthn/webauthntest) のソフトウェア認証器を使います。
+
+## ライブラリがやること・アプリがやること
+
+go-webauthn は、オプションの組み立てと §7.1・§7.2 の検証手順の大部分を引き受けてくれます。一方で、次の事項は**アプリ側の責任**として残ります。
+
+| やること | 担当 | 根拠 |
+|---|---|---|
+| challenge の生成、オプションの組み立て | ライブラリ | <Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" /> |
+| clientDataJSON・rpIdHash・UP/UV・BE/BS・署名の検証 | ライブラリ | <Spec id="webauthn" sec="7.1" anchor="sctn-registering-a-new-credential" />、<Spec id="webauthn" sec="7.2" anchor="sctn-verifying-assertion" /> |
+| `userHandle` のアカウントがそのクレデンシャルを持っているかの確認 | ライブラリ（アプリはアカウントを引く関数を渡す） | §7.2 手順 6 |
+| ユーザーハンドル（`user.id`）を個人情報を含まない乱数にする | **アプリ** | <Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" /> |
+| セッションデータ（challenge を含む）をサーバー側に保存し、1 回だけ使う | **アプリ** | <Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" /> |
+| credential ID がほかのユーザーに登録済みでないかの確認 | **アプリ** | §7.1 手順 26 |
+| クレデンシャルレコードの保存（公開鍵、signCount、フラグ、transports） | **アプリ** | §7.1 手順 27・29 |
+| 認証後の signCount・BS などの書き戻し | **アプリ** | §7.2 手順 24 |
+| 署名カウンタが増えなかったときの扱い | **アプリ** | §7.2 手順 22 |
+| 複数のパスキーの登録、アカウント復旧 | **アプリ** | <Spec id="webauthn" sec="13.4.6" anchor="sctn-credential-loss-key-mobility" />、<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" /> |
+
+## 手順
+
+<Steps>
+
+1. ### RP ID とオリジンを決めて設定を作る
+
+   **RP ID** はパスキーのスコープになるドメインです。登録済みのパスキーは RP ID に結びつくので、あとから変えられません（[RP ID のルール](../../../protocols/webauthn/overview/#rp-id-のルール)）。**オリジン**は、ブラウザが `clientDataJSON` に書き込む値（`https://example.com` など）で、go-webauthn はこれを完全一致で照合します。
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="config" />
+
+   - `RPOrigins` には、ログイン画面を提供するオリジンを**すべて、完全な形で**並べます。サブドメインを広く許すと、そのどこかで攻撃者のスクリプトが動いたときに悪用されます（<Spec id="webauthn" sec="13.4.8" anchor="sctn-code-injection" />）
+   - `RPDisplayName` は `rp.name` になります。仕様上は非推奨ですが必須のメンバーで、go-webauthn も空だと登録の開始時にエラーにします
+   - 開発中は `RPID: "localhost"`、`RPOrigins: []string{"http://localhost:8080"}` のように設定できます。`http` が許されるのは `localhost` だけです
+
+2. ### ユーザーのモデルを作る
+
+   go-webauthn の `webauthn.User` インターフェースを満たす型を作ります。重要なのは `WebAuthnID()` が返す**ユーザーハンドル**です。
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="user" />
+
+   - ユーザーハンドルは認証器に保存され、ユーザー検証の前に読み出されることもあります。ユーザー名・メールアドレス・それらのハッシュを使ってはいけません（MUST NOT）。64 バイトの乱数が推奨（RECOMMENDED）です（<Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" />）
+   - データベースの主キーとは別の列にし、アカウントの存続中は変えないでください。パスキーでのログインでは、この値でアカウントを探します
+
+3. ### クレデンシャルの保存先を作る
+
+   登録に成功すると、go-webauthn は `webauthn.Credential` を返します。これをユーザーに結びつけて保存します。
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="store" />
+
+   保存すべき項目と、go-webauthn のフィールドの対応は次のとおりです（§7.1 手順 27）。
+
+   | クレデンシャルレコードの項目 | `webauthn.Credential` のフィールド |
+   |---|---|
+   | `id` | `ID`（**一意制約を付ける**） |
+   | `publicKey` | `PublicKey`（COSE_Key のバイト列） |
+   | `signCount` | `Authenticator.SignCount` |
+   | `uvInitialized` | `Flags.UserVerified` |
+   | `transports` | `Transport` |
+   | `backupEligible` | `Flags.BackupEligible` |
+   | `backupState` | `Flags.BackupState` |
+
+   `Credential` 構造体には JSON のタグが付いているので、丸ごと JSON で保存することもできます。ただし credential ID とユーザーの対応は、検索と一意制約のために独立した列にしてください。
+
+   <Aside type="caution" title="credential ID の重複は go-webauthn が確かめない">
+   §7.1 手順 26 は、credential ID がすでにどのユーザーかに登録されていたら登録を失敗させるべき（SHOULD）としています。攻撃者が被害者の credential ID と公開鍵を自分のアカウントに登録し、被害者を攻撃者のアカウントにログインさせる攻撃を防ぐためです（[解説](../../../protocols/webauthn/registration/#手順-2526-credential-id-の確認)）。go-webauthn v0.18.2 の `FinishRegistration` はこの確認をしないので、例では `AddCredential` で確かめています。本番ではデータベースの一意制約で保証してください。
+   </Aside>
+
+4. ### セッションデータをサーバー側に保存する
+
+   `BeginRegistration` や `BeginDiscoverableMediatedLogin` は、ブラウザに渡すオプションと一緒に `*webauthn.SessionData` を返します。この中には **challenge** が入っています。`Finish*` を呼ぶときに同じものを渡す必要があります。
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="ceremony" />
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="ceremony-store" />
+
+   - `SessionData` は**サーバー側**に保存し、ブラウザには推測できない ID だけを Cookie で渡します。署名なしの Cookie にそのまま入れると、challenge を書き換えられます
+   - 取り出したら**成功・失敗にかかわらず削除**します。同じ challenge で二度検証させない（リプレイ対策）ためです
+   - 有効期限を付けます。§13.4.3 は、challenge の有効期間を推奨タイムアウトの上限（10 分、<Spec id="webauthn" sec="15.1" anchor="sctn-timeout-recommended-range" />）程度にすべき（SHOULD）としています
+   - 登録用とログイン用を取り違えないよう、種類（`kind`）も保存します
+
+5. ### 登録のハンドラを書く
+
+   ログインしていなければ新しいアカウントを作り（サインアップ）、ログインしていればそのアカウントにパスキーを追加します。
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="register-begin" />
+
+   - `WithExclusions` で、そのユーザーの既存のパスキーを `excludeCredentials` に並べます。同じ認証器に二重にパスキーを作らせないためです（SHOULD、<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />）
+   - `CredentialParametersRecommendedL3()` は -8（EdDSA）、-7（ES256）、-257（RS256）を返します。WebAuthn L3 が「少なくとも含めるべき（SHOULD）」とする 3 つです
+   - `attestation` は既定の `none` のままにしています。一般向けのサービスでは、たいていこれで十分です（[アテステーションは必要か](../../../protocols/webauthn/registration/#アテステーションは必要か)）
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="register-finish" />
+
+   `FinishRegistration` がエラーを返さなければ、§7.1 の検証（challenge、origin、rpIdHash、UP、alg、BE/BS など）は通っています。そのあとの credential ID の重複確認と保存がアプリの仕事です。
+
+6. ### ログインのハンドラを書く
+
+   ユーザー名を聞かずに、パスキーでログインさせます。`allowCredentials` は空になります。
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="login-begin" />
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="login-finish" />
+
+   - `FinishPasskeyLogin` には、`userHandle` からユーザーを引く関数を渡します。go-webauthn は、そのユーザーが `rawID` のクレデンシャルを持っているか、`userHandle` がユーザーの `WebAuthnID()` と一致するかを確かめます（§7.2 手順 6）
+   - 返ってきた `Credential` には、新しい `SignCount` や `Flags.BackupState` が反映されています。**必ず保存し直します**（§7.2 手順 24）
+   - 署名カウンタが増えていなかった場合、go-webauthn はエラーにせず `Authenticator.CloneWarning` を `true` にするだけです。どう扱うかはアプリが決めます。例ではログインを拒否し、ほかのパスキーやアカウント復旧を使ってもらう方針にしています（[署名カウンタ](../../../protocols/webauthn/authentication/#署名カウンタ)）
+   - ログインに成功したら、セッション ID を**新しく発行**します（セッション固定攻撃の対策）
+
+7. ### ブラウザ側を書く
+
+   WebAuthn Level 3 には、サーバーから受け取った JSON をそのまま `create()` / `get()` のオプションに変換する `PublicKeyCredential.parseCreationOptionsFromJSON()`（<Spec id="webauthn" sec="5.1.8" anchor="sctn-parseCreationOptionsFromJSON" />）と `parseRequestOptionsFromJSON()`（<Spec id="webauthn" sec="5.1.9" anchor="sctn-parseRequestOptionsFromJSON" />）、結果を JSON にする `toJSON()`（<Spec id="webauthn" anchor="dom-publickeycredential-tojson">§5.1 toJSON()</Spec>）があります。base64url とバイナリの変換を自分で書く必要はありません。go-webauthn が返す JSON（`{"publicKey": {...}}`）の `publicKey` は、そのまま渡せる形です。
+
+   まず、これらの API があるかを確かめます。
+
+   ```js
+   export function supportsPasskeyJSON() {
+     return (
+       typeof PublicKeyCredential !== "undefined" &&
+       typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function" &&
+       typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function"
+     );
+   }
+   ```
+
+   登録（サインアップ、またはパスキーの追加）:
+
+   ```js
+   // サインアップ（ログイン済みなら、そのアカウントへのパスキー追加）。
+   export async function registerPasskey(username) {
+     // サーバーは {"publicKey": {...}} を返す（PublicKeyCredentialCreationOptionsJSON）
+     const { publicKey } = await postJSON("/passkey/register/begin", { username });
+     const credential = await navigator.credentials.create({
+       publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey),
+     });
+     // toJSON() は RegistrationResponseJSON を返す。バイナリはすべて base64url 文字列になっている
+     return postJSON("/passkey/register/finish", credential.toJSON());
+   }
+   ```
+
+   ユーザー名欄の自動入力候補にパスキーを出す（conditional UI）:
+
+   ```html
+   <input name="username" autocomplete="username webauthn" required>
+   ```
+
+   ```js
+   // ユーザー名欄の自動入力候補にパスキーを出す（conditional mediation）。
+   // 入力欄には autocomplete="username webauthn" が必要（§5.1.4.1）。
+   // ユーザーが候補を選ぶまで Promise は解決しない。
+   export async function startConditionalUI() {
+     if (!supportsPasskeyJSON()) return null;
+     // §5.1.4: conditional mediation を使う前に、対応しているか確かめるべき（SHOULD）
+     if (!(await PublicKeyCredential.isConditionalMediationAvailable?.())) return null;
+
+     const { publicKey, mediation } = await postJSON("/passkey/login/begin?mediation=conditional");
+     conditionalRequest = new AbortController();
+     try {
+       const credential = await navigator.credentials.get({
+         mediation, // "conditional"
+         publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
+         signal: conditionalRequest.signal,
+       });
+       return await postJSON("/passkey/login/finish", credential.toJSON());
+     } catch (err) {
+       if (err.name === "AbortError") return null; // ボタンでのログインに切り替えた
+       throw err;
+     }
+   }
+   ```
+
+   「パスキーでログイン」ボタン（モーダルの選択画面）:
+
+   ```js
+   // 「パスキーでログイン」ボタン。モーダルの選択画面が出る。
+   export async function signInWithPasskey() {
+     // 待機中の conditional なリクエストがあれば先に中止する（ブラウザは get() を同時に 1 つしか処理しない）
+     conditionalRequest?.abort();
+     const { publicKey } = await postJSON("/passkey/login/begin");
+     const credential = await navigator.credentials.get({
+       publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
+     });
+     return postJSON("/passkey/login/finish", credential.toJSON());
+   }
+   ```
+
+   主要ブラウザの対応状況は次のとおりです（MDN の browser-compat-data、2026-12-04 時点。Edge は Chrome と、iOS の Safari は macOS の Safari と同じバージョン）。
+
+   | API | Chrome / Edge | Firefox | Safari |
+   |---|---|---|---|
+   | `parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` / `toJSON()` | 129 | 119 | 18.4 |
+   | `isConditionalMediationAvailable()` | 108 | 119 | 16 |
+   | `getClientCapabilities()` | 133 | 135 | 17.4 |
+
+   <Aside type="note" title="JSON 変換 API がないブラウザへの対応">
+   古いブラウザでは `parseCreationOptionsFromJSON` などがありません。その場合は、`challenge`・`user.id`・`excludeCredentials[].id`・`allowCredentials[].id` を base64url から `ArrayBuffer` に変換してから `create()` / `get()` に渡し、結果の `rawId`・`clientDataJSON`・`attestationObject`・`authenticatorData`・`signature`・`userHandle` を base64url に変換して送る処理を自分で書きます（base64url はパディングなし、<Spec id="webauthn" sec="3" anchor="sctn-dependencies" />）。例では、API がなければパスキーの UI を出さずにメッセージを表示するだけにしています。
+   </Aside>
+
+8. ### アカウント復旧の道を用意する
+
+   パスキーだけでログインさせる場合、**すべてのパスキーを失ったユーザーがどうやってアカウントに戻るか**を決めておく必要があります。仕様は鍵のバックアップ方法を定めておらず、代わりに複数のクレデンシャルの登録を求めています。
+
+   - RP は、1 つのアカウントに**複数のクレデンシャルを登録できるようにし、それを促すべき**（SHOULD）です（<Spec id="webauthn" sec="13.4.6" anchor="sctn-credential-loss-key-mobility" />）。例では、ログイン済みで登録を始めると既存のアカウントにパスキーを追加します
+   - BE = 0（デバイス固定）のパスキーしかないユーザーには、追加の認証器の登録かアカウント復旧の手段を用意すべき（SHOULD）です（<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" />）。`/me` で各パスキーの BE/BS を返しているのは、この案内に使うためです
+   - BS が 1 → 0 になった（バックアップされなくなった）ら、ほかのクレデンシャルの追加を案内すべき（SHOULD）です（同節）
+
+   復旧手段（メールでの確認、サポート窓口での本人確認など）は、**パスキーより弱い経路**になりがちです。攻撃者は一番弱い経路を狙うので、復旧の際は通知を送る、一定期間は重要な操作を制限する、といった対策を組み合わせてください。
+
+   <Aside type="note" title="パスキーの削除をブラウザに伝える">
+   ユーザーがサイト上でパスキーを削除しても、認証器やパスワードマネージャーには残ったままで、ログイン時の候補に出続けます。WebAuthn Level 3 の signal API（<Spec id="webauthn" sec="5.1.10" anchor="sctn-signal-methods" />）を使うと、`signalUnknownCredential()` などで「この credential ID はもう使えない」とクライアントに伝えられます。MDN の browser-compat-data（2026-12-04 時点）によると、Chrome 132 と Safari 26 が対応し、Firefox は未対応です。
+   </Aside>
+
+9. ### テストで攻撃シナリオを確かめる
+
+   ブラウザと認証器の代わりにソフトウェア認証器を使い、`httptest` のサーバーに対してフロー全体を動かします。
+
+   <GoCode file="practice/webauthn/passkey/passkey_test.go" region="test-flow" />
+
+   正常系だけでなく、「フィッシングサイトのオリジン」「別の RP ID」「古い challenge」「UP なし」「challenge の期限切れ」「他人の credential ID の登録」「署名カウンタの巻き戻し」が拒否されることも確かめます。
+
+   <GoCode file="practice/webauthn/passkey/passkey_test.go" region="test-duplicate" />
+
+   ```sh
+   go test ./practice/webauthn/passkey/
+   ```
+
+</Steps>
+
+## チェックリスト
+
+- [ ] RP ID を決め、`RPOrigins` にはログイン画面を提供するオリジンを完全な形で並べている
+- [ ] `user.id`（ユーザーハンドル）は 64 バイトの乱数で、個人情報やそのハッシュを含まない
+- [ ] `SessionData` はサーバー側に保存し、ブラウザには推測できない ID だけを渡している
+- [ ] `SessionData` は 1 回使ったら削除し、有効期限を付けている
+- [ ] credential ID に一意制約があり、登録済みの ID の登録を拒否している
+- [ ] クレデンシャルレコードに公開鍵・signCount・UV・transports・BE・BS を保存している
+- [ ] ログインのたびに signCount と BS を書き戻している
+- [ ] `CloneWarning` の扱いを決めている
+- [ ] `excludeCredentials` に既存のパスキーを並べている
+- [ ] 1 つのアカウントに複数のパスキーを登録できる
+- [ ] すべてのパスキーを失った場合の復旧手段がある
+- [ ] conditional UI の入力欄に `autocomplete="username webauthn"` を付けている
+- [ ] エラーの詳細はログに残し、ユーザーには一般的なメッセージだけを返している
+
+<Aside type="caution" title="この例を本番に持ち込む前に">
+例では、ユーザー・クレデンシャル・セッションデータ・ログインセッションをメモリ上の map に保存しています。複数台のサーバーで動かす場合は、データベースと Redis などの共有ストアに置き換えてください。期限切れのセッションデータを掃除する仕組みも必要です。また、サインアップのハンドラは「ユーザー名が使われているか」を返すので、ユーザー名の列挙に使えます。仕様のプライバシーの節（<Spec id="webauthn" sec="14.6.2" anchor="sctn-username-enumeration" />）の対策も検討してください。
+</Aside>
+
+## 次に読む
+
+- [登録（クレデンシャルの作成）](../../../protocols/webauthn/registration/): go-webauthn が内部で行っている §7.1 の検証手順
+- [認証（アサーションの検証）](../../../protocols/webauthn/authentication/): §7.2 の検証手順、conditional mediation、署名カウンタ
+- [WebAuthn・パスキー・FIDO2 の関係](../../../protocols/webauthn/overview/): RP ID、UP/UV、同期パスキーと BE/BS

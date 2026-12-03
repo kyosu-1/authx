@@ -95,7 +95,7 @@ import GoCode from '../../../../components/GoCode.astro';
 
 ## 7. 確認済みの事実（2026-12-04 時点、一次情報で確認）
 
-- **OAuth 2.1** は Internet-Draft のまま（draft-ietf-oauth-v2-1-17、2026-10-30）。RFC ではない。
+- **OAuth 2.1** は Internet-Draft のまま（draft-ietf-oauth-v2-1-17、2026-10-31）。RFC ではない。
 - **OAuth 2.0 for Browser-Based Applications** は **RFC 10017**（BCP 212、2026 年 8 月）。RFC 8252（Native Apps）と同じ BCP 212。
 - **RFC 9700**（OAuth 2.0 Security BCP）は BCP 240、2025 年 1 月。RFC 6749 / 6750 / 6819 を更新。
 - **RFC 10027**: Cross-Device Flows のセキュリティ BCP（BCP 247、2026 年 8 月）。
@@ -112,6 +112,10 @@ import GoCode from '../../../../components/GoCode.astro';
 
 ### アンカー ID（RFC 以外）
 
-- OIDC Core: `IDToken`(§2), `CodeFlowAuth`(§3.1), `AuthRequest`(§3.1.2.1), `AuthResponseValidation`(§3.1.2.7), `TokenResponse`(§3.1.3.3), `TokenResponseValidation`(§3.1.3.5), `CodeIDToken`(§3.1.3.6), `IDTokenValidation`(§3.1.3.7), `CodeFlowTokenValidation`(§3.1.3.8), `StandardClaims`(§5.1), `UserInfo`(§5.3), `UserInfoResponseValidation`(§5.3.4), `ClientAuthentication`(§9), `Signing`(§10.1), `RefreshTokens`(§12), `ImplementationConsiderations`(§15), `ServerMTI`(§15.1), `RPMTI`(§15.4), `NonceNotes`(§15.5.2), `Security`(§16), `HybridIDToken`(§3.3.2.11), `ImplicitIDToken`(§3.2.2.10)
+- OIDC Core: `IDToken`(§2), `CodeFlowAuth`(§3.1), `AuthRequest`(§3.1.2.1), `AuthResponseValidation`(§3.1.2.7), `TokenResponse`(§3.1.3.3), `TokenResponseValidation`(§3.1.3.5), `CodeIDToken`(§3.1.3.6), `IDTokenValidation`(§3.1.3.7), `CodeFlowTokenValidation`(§3.1.3.8), `StandardClaims`(§5.1), `UserInfo`(§5.3), `UserInfoResponseValidation`(§5.3.4), `ClientAuthentication`(§9), `Signing`(§10.1), `RefreshTokens`(§12), `ImplementationConsiderations`(§15), `ServerMTI`(§15.1), `RPMTI`(§15.4), `NonceNotes`(§15.5.2), `Security`(§16), `HybridIDToken`(§3.3.2.11), `ImplicitIDToken`(§3.2.2.10), `Terminology`(§1.2), `Authentication`(§3), `ScopeClaims`(§5.4), `UserInfoResponse`(§5.3.2), `ClaimStability`(§5.7), `SubjectIDTypes`(§8), `RotateSigKeys`(§10.1.1), `TokenSubstitution`(§16.11)
+- OIDC RP-Initiated Logout: `RPLogout`(§2), `RedirectionAfterLogout`(§3)
+- OIDC Discovery（追加）: `IssuerIdentifier`, `OPMetadata`
+- OIDC Registration: `ClientRegistration`(§3)
+- **OIDC errata set 2 の注意**: `azp` について、拡張を使わない実装は「azp を使わず無視することが推奨される」（Core §2）。errata 1 以前の「複数 aud なら azp を確認すべき」とは異なる。
 - OIDC Discovery: `IssuerDiscovery`(§2), `ProviderMetadata`(§3), `ProviderConfig`(§4), `ProviderConfigurationRequest`(§4.1), `ProviderConfigurationResponse`(§4.2), `ProviderConfigurationValidation`(§4.3), `Impersonation`(§7.2)
 - WebAuthn L3: `sctn-rp-operations`(§7), `sctn-registering-a-new-credential`(§7.1), `sctn-verifying-assertion`(§7.2), `sctn-authenticator-data`(§6.1), `sctn-sign-counter`(§6.1.1), `sctn-credential-backup`(§6.1.3), `sctn-attestation`(§6.5), `sctn-attestation-formats`(§6.5.2), `sctn-attestation-types`(§6.5.3), `sctn-defined-attestation-formats`(§8), `dictionary-client-data`(§5.8.1), `enum-userVerificationRequirement`(§5.8.6)。用語: `user-verification`, `concept-user-present`, `signature-counter`, `passkey`, `discoverable-credential`, `backup-eligibility`, `backup-state`, `authdata-flags-up` / `-uv` / `-be` / `-bs` / `-at` / `-ed`

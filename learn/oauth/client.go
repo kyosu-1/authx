@@ -225,6 +225,11 @@ func (c *Config) Exchange(ctx context.Context, code string, tx *Transaction) (*T
 	if tok.AccessToken == "" || tok.TokenType == "" {
 		return nil, errors.New("oauth: token response is missing access_token or token_type")
 	}
+	// 種類を理解できないアクセストークンは使ってはならない（RFC 6749 §7.1）。
+	// このクライアントが扱えるのは Bearer だけ。値は大文字小文字を区別しない（RFC 6749 §5.1）
+	if !strings.EqualFold(tok.TokenType, "Bearer") {
+		return nil, fmt.Errorf("oauth: unsupported token_type %q", tok.TokenType)
+	}
 	return &tok, nil
 }
 

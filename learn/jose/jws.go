@@ -48,6 +48,12 @@ var (
 // ParseCompact は JWS Compact Serialization を分解する（RFC 7515 §5.2）。
 // この時点では署名を検証していないので、ヘッダとペイロードを信用してはいけない。
 func ParseCompact(token string) (*JWS, error) {
+	// 使える文字は base64url の文字（英数字・"-"・"_"）とピリオドだけ。改行・空白・"=" や、
+	// JSON Serialization の "{" などを含むものは拒否する（RFC 7515 §5.2 手順 2・6・7）。
+	// Go の base64 デコーダは改行（\r と \n）を読み飛ばすので、デコードの前にここで確かめる。
+	if !isCompactChars(token) {
+		return nil, fmt.Errorf("%w: invalid character", ErrMalformed)
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 { // JWE（5 つ）や不正な形式は拒否する
 		return nil, ErrMalformed
@@ -65,7 +71,8 @@ func ParseCompact(token string) (*JWS, error) {
 		return nil, fmt.Errorf("%w: signature: %v", ErrMalformed, err)
 	}
 	var h Header
-	if err := json.Unmarshal(hdrBytes, &h); err != nil {
+	// UTF-8 の JSON オブジェクトとして、メンバー名を完全一致で読む（RFC 7515 §5.2 手順 3）
+	if err := decodeJSONObject(hdrBytes, &h); err != nil {
 		return nil, fmt.Errorf("%w: header JSON: %v", ErrMalformed, err)
 	}
 	if h.Alg == "" {
@@ -85,9 +92,23 @@ func ParseCompact(token string) (*JWS, error) {
 }
 
 // b64 は base64url（パディングなし）をデコードする（RFC 7515 §2）。
-// パディングや標準 base64 の文字（+ /）を含むものは不正として扱う。
+// 使える文字は isCompactChars で確認済み。Strict は余分なビットが 0 でないものも拒否する。
 func b64(s string) ([]byte, error) {
 	return base64.RawURLEncoding.Strict().DecodeString(s)
+}
+
+// isCompactChars は、s が base64url の文字とピリオドだけでできているかを確かめる。
+func isCompactChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9':
+		case c == '-', c == '_', c == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // #endregion parse
@@ -103,7 +124,7 @@ func (j *JWS) Verify(key *JWK, allowedAlgs []string) error {
 		return fmt.Errorf("%w: %q", ErrAlgNotAllowed, alg)
 	}
 	// 鍵の種類とアルゴリズムが合っているか（例: RSA 鍵で ES256 を検証しない）
-	if !keyMatchesAlg(key, alg) {
+	if !keyMatchesAlg(key, alg, allowedAlgs) {
 		return fmt.Errorf("%w: key %q cannot be used with %q", ErrNoMatchingKey, key.Kid, alg)
 	}
 	if err := verifySignature(alg, key.PublicKey(), j.signingInput, j.signature); err != nil {
@@ -124,7 +145,7 @@ func (j *JWS) VerifyWithSet(set *JWKSet, allowedAlgs []string) (*JWK, error) {
 	if j.Header.Alg == "none" || !slices.Contains(allowedAlgs, j.Header.Alg) {
 		return nil, fmt.Errorf("%w: %q", ErrAlgNotAllowed, j.Header.Alg)
 	}
-	cands := set.Candidates(j.Header.Kid, j.Header.Alg)
+	cands := set.Candidates(j.Header.Kid, j.Header.Alg, allowedAlgs)
 	if len(cands) == 0 {
 		return nil, ErrNoMatchingKey
 	}
@@ -139,12 +160,19 @@ func (j *JWS) VerifyWithSet(set *JWKSet, allowedAlgs []string) (*JWK, error) {
 // #endregion verify-with-set
 
 // keyMatchesAlg は鍵の kty / crv / alg がアルゴリズムと整合するか確認する。
-func keyMatchesAlg(k *JWK, alg string) bool {
-	if k.Alg != "" && k.Alg != alg { // 鍵に alg が指定されていればそれ以外では使わない
+//
+// 1 つの鍵は 1 つのアルゴリズムだけで使う（RFC 8725 §3.1）。JWK に alg があれば、それ以外では使わない。
+// alg のない RSA 鍵は RS256 にも PS256 にも使えてしまうので、許可リストに両方が入っているときは
+// どちらの鍵か決められないとして使わない（許可リストの RSA アルゴリズムが 1 つなら、その鍵とみなす）。
+func keyMatchesAlg(k *JWK, alg string, allowedAlgs []string) bool {
+	if k.Alg != "" && k.Alg != alg {
 		return false
 	}
 	switch alg {
 	case "RS256", "PS256":
+		if k.Alg == "" && slices.Contains(allowedAlgs, "RS256") && slices.Contains(allowedAlgs, "PS256") {
+			return false
+		}
 		return k.Kty == "RSA"
 	case "ES256":
 		return k.Kty == "EC" && k.Crv == "P-256"

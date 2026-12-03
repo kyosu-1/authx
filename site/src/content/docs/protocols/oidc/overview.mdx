@@ -1,0 +1,297 @@
+---
+title: OpenID Connect の全体像
+description: OpenID Connect は OAuth 2.0 の上に「ログイン」の仕組みを足したもの。アクセストークンだけでログインさせると何が危ないのか、ID トークン・UserInfo・nonce が何を解決しているのかを、仕様の根拠と攻撃シナリオから理解する。
+sidebar:
+  order: 1
+specs: [oidc-core, oidc-discovery, oidc-registration, rfc6749, rfc9700]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+
+**OpenID Connect**（OIDC）は、OAuth 2.0 の上に「ユーザーが誰で、いつ・どのように認証されたか」をアプリに安全に伝える仕組みを足したプロトコルです。「Google でログイン」「Microsoft アカウントでサインイン」のような、外部のアカウントを使ったログインの多くは OpenID Connect で動いています。
+
+中心になるのは **ID トークン** です。ID トークンは「どの発行者が、どのアプリに宛てて、どのユーザーの認証結果を伝えているか」を、署名付きで表したデータです（<Spec id="oidc-core" sec="2" anchor="IDToken" />）。OAuth 2.0 のアクセストークンだけでは、この情報を安全に得られません。
+
+<Aside type="tip" title="この記事で分かること">
+- OAuth 2.0（認可）と OpenID Connect（認証）は何が違うのか
+- アクセストークンだけで「ログイン」させると、どんな攻撃が成立するのか
+- OP・RP・ID トークン・UserInfo・`openid` スコープ・nonce の役割
+- ユーザーを `iss` と `sub` の組で識別し、メールアドレスで識別してはいけない理由
+- Discovery と動的クライアント登録の概要
+</Aside>
+
+## OAuth 2.0 と OpenID Connect の違い
+
+OAuth 2.0 は **認可**（API を呼ぶ権限を、ユーザーからアプリに委ねる）の仕組みです。アクセストークンは「この API を、この範囲で呼んでよい」という許可を表し、受け取って検証するのはリソースサーバー（API）です。<Spec id="rfc6749" sec="1.4" /> は、アクセストークンの文字列は通常クライアントにとって**不透明**（中身を解釈しない前提のもの）だと書いています。OAuth 2.0 自体は、クライアントが「いまログインしているのは誰か」を知る方法を定めていません。
+
+OpenID Connect は **認証**（いまアプリを使っているのが誰かを確かめる）の仕組みです。OP（後述）がユーザーを認証し、その結果を ID トークンとしてアプリに返します。<Spec id="oidc-core" sec="3" anchor="Authentication" /> は、OpenID Connect が「エンドユーザーをログインさせる、またはすでにログインしていることを確認するために認証を行う」と説明しています。
+
+| | アクセストークン（OAuth 2.0） | ID トークン（OpenID Connect） |
+|---|---|---|
+| 何を表すか | API を呼ぶ権限 | 認証の結果（誰が・いつ・どう認証されたか） |
+| 誰に宛てたものか | リソースサーバー（API） | クライアント（RP）。`aud` に `client_id` が入る |
+| 誰が検証するか | リソースサーバー | クライアント |
+| 形式 | 決まっていない（不透明な文字列が多い） | 署名付きの JWT と決まっている |
+
+<Aside type="note">
+認証と認可の違いそのものは [認証と認可](../../../basics/authn-authz/) で、OAuth 2.0 の全体像は [OAuth 2.0 の全体像](../../oauth/overview/) で解説しています。
+</Aside>
+
+## 「OAuth でログイン」はなぜ危ないのか
+
+OpenID Connect を使わずに、次のような「ログイン」を作ってしまう例があります。
+
+1. OAuth 2.0 でアクセストークンを手に入れる
+2. そのトークンでプロバイダの「自分の情報」API（`/me` など）を呼ぶ
+3. 返ってきたユーザー ID でアプリにログインさせる
+
+一見正しく動きますが、アクセストークンには「**どのアプリのために発行されたか**」をアプリ側で確かめる仕組みがありません。トークンをブラウザやモバイルアプリから受け取る構成では、他のアプリ宛てのトークンを差し込まれても気づけません。<Spec id="rfc6749" sec="10.16" /> は、Implicit フローについて「この仕様は、アクセストークンがどのクライアントに発行されたかをクライアントが判断する方法を提供しない」と明記しています。また `/me` API の結果からは、ユーザーが「いつ・どのように」認証されたかも分かりません。
+
+### 攻撃シナリオ: トークンのすり替え
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor V as 被害者
+    participant E as 攻撃者のアプリ<br/>(占いアプリ)
+    actor A as 攻撃者
+    participant C as 正規のアプリ<br/>(写真アプリ)
+    participant P as プロバイダ<br/>(/me API)
+
+    V->>E: 占いアプリに「プロバイダでログイン」
+    Note over E: 被害者のアクセストークンを<br/>正当な手順で受け取る
+    E-->>A: 被害者のアクセストークン
+    A->>C: 自分のログイン処理に<br/>被害者のトークンを差し込む
+    C->>P: GET /me (被害者のトークン)
+    P-->>C: 被害者のユーザー ID
+    Note over C: 被害者としてログインさせてしまう
+```
+
+攻撃者は、同じプロバイダを使う無害そうなアプリ（占いアプリなど）を用意します。被害者がそのアプリにログインすると、攻撃者は被害者のアクセストークンを**正当な手順で**手に入れます。あとは、そのトークンを正規のアプリのログイン処理に差し込むだけです。差し込み口になるのは、Implicit フローのリダイレクト（URL のフラグメントにトークンが載る）や、「モバイルアプリがアクセストークンをサーバーに送ってログインする」API などです。
+
+正規のアプリが `/me` を呼ぶと、プロバイダは正しいトークンなので被害者の情報を返します。正規のアプリは「被害者本人がログインした」と思い込みます。正規のアプリが、自分の権限で他人のために働かされる **混乱した代理人**（confused deputy）の典型です。
+
+### OpenID Connect はどう防ぐか
+
+ID トークンは、`iss`・`sub`・`aud` などのクレームを含む署名付きのトークンなので、RP はすり替えを検出できます（<Spec id="oidc-core" sec="16.11" anchor="TokenSubstitution" />）。
+
+| ID トークンの要素 | 何を確かめられるか | 根拠 |
+|---|---|---|
+| `aud` | 自分（`client_id`）に宛てて発行されたか。占いアプリ宛ての ID トークンは拒否できる | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| `iss` | 信頼している OP が発行したか | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| `nonce` | 自分がこのブラウザで始めたログイン試行の結果か | <Spec id="oidc-core" sec="2" anchor="IDToken" /> |
+| 署名 | OP が発行したまま改ざんされていないか | <Spec id="oidc-core" sec="2" anchor="IDToken" /> |
+
+アプリは、これらを検証してからユーザーをログインさせます。検証の手順は [ID トークンの検証](../id-token/) で 1 つずつ解説します。
+
+## 登場人物と用語
+
+OpenID Connect は OAuth 2.0 の用語を言い換えて使います（<Spec id="oidc-core" sec="1.2" anchor="Terminology" />）。
+
+| 用語 | 意味 | OAuth 2.0 での立場 |
+|---|---|---|
+| エンドユーザー（End-User） | ログインする人 | リソースオーナー |
+| OP（OpenID Provider） | ユーザーを認証し、その結果をクレームとして RP に提供するサーバー。例: Google、Microsoft Entra ID、Keycloak | 認可サーバー |
+| RP（Relying Party） | OP の認証結果に依存（rely）してユーザーをログインさせるアプリ | クライアント |
+| クレーム（Claim） | ユーザーなどについて主張される情報 1 つ（例: `email`） | — |
+| ID トークン | 認証イベントについてのクレームを含む JWT | — |
+| UserInfo エンドポイント | アクセストークンを示すと、ユーザーのクレームを返す API | 保護されたリソース |
+| issuer 識別子 | OP を識別する `https` の URL。クエリやフラグメントを含まない | — |
+| subject 識別子（`sub`） | OP の中でユーザーを識別する値。使い回されない | — |
+
+アプリを作る側から見ると、「ログインに使う外部サービス」が OP、「自分たちが作るアプリ」が RP です。
+
+## 全体の流れ（認可コードフロー）
+
+OpenID Connect には 3 つのフローがありますが、ここでは新しいアプリに使うべき **認可コードフロー**（<Spec id="oidc-core" sec="3.1" anchor="CodeFlowAuth" />）を見ます（理由は後述の「3 つのフロー」で説明します）。OAuth 2.0 の [認可コードフロー + PKCE](../../oauth/authorization-code-pkce/) とほぼ同じ形で、違いは `openid` スコープと `nonce` を送ること、トークンレスポンスに ID トークンが入ることです。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as ユーザー
+    participant B as ブラウザ
+    participant RP as RP<br/>(app.example)
+    participant OP as OP<br/>(op.example)
+
+    U->>B: 「ログイン」をクリック
+    B->>RP: GET /login
+    Note over RP: state・nonce・code_verifier を生成し<br/>このブラウザのセッションに保存
+    RP-->>B: 302 認可エンドポイントへ<br/>(scope=openid, state, nonce, code_challenge)
+    B->>OP: GET /authorize?scope=openid&...
+    OP->>U: ログイン画面・同意画面
+    U->>OP: ログインして「許可」
+    OP-->>B: 302 redirect_uri へ (code, state)
+    B->>RP: GET /callback?code=...&state=...
+    Note over RP: state を検証
+    RP->>OP: POST /token (code, code_verifier, クライアント認証)
+    OP-->>RP: ID トークン + アクセストークン
+    Note over RP: ID トークンを検証<br/>（署名・iss・aud・exp・nonce …）
+    RP->>OP: GET /userinfo (アクセストークン)
+    OP-->>RP: クレーム (sub, name, email …)
+    Note over RP: (iss, sub) でユーザーを特定し<br/>アプリのセッションを作る
+    RP-->>B: ログイン完了
+```
+
+<Spec id="oidc-core" sec="3.1" anchor="CodeFlowAuth" /> が挙げる認可コードフローの利点は、**すべてのトークンがトークンエンドポイントから返る**ので、トークンがブラウザ（とブラウザにアクセスできる悪意あるアプリ）に露出しないこと、そしてトークンを渡す前に OP がクライアントを認証できることです。
+
+### openid スコープ
+
+認証リクエストは、OAuth 2.0 の認可リクエストに OpenID Connect のパラメータを足したものです（<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />）。
+
+```http
+GET /authorize?response_type=code
+  &client_id=s6BhdRkqt3
+  &redirect_uri=https%3A%2F%2Fapp.example%2Fcallback
+  &scope=openid%20profile%20email
+  &state=af0ifjsldkj
+  &nonce=n-0S6_WzA2Mj
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256 HTTP/1.1
+Host: op.example
+```
+
+`scope` には `openid` を**必ず含めます**（MUST）。`openid` がない場合の動作は「まったく規定されていない」とされています。つまり、`openid` を付けないリクエストは OpenID Connect のリクエストではありません。`profile`・`email`・`address`・`phone` は、それぞれ対応するクレームを要求するスコープです（<Spec id="oidc-core" sec="5.4" anchor="ScopeClaims" />）。
+
+`nonce` は、ID トークンを「このログイン試行」に結びつけるための値です。認可コードフローでは省略可能（OPTIONAL）ですが、このサイトでは常に付けることをおすすめします。理由は [ID トークンの検証](../id-token/) で説明します。
+
+### ID トークン
+
+トークンレスポンスには、OAuth 2.0 のパラメータに加えて `id_token` が必ず入ります（<Spec id="oidc-core" sec="3.1.3.3" anchor="TokenResponse" />）。ID トークンは JWT で、デコードすると次のようなクレームが入っています（<Spec id="oidc-core" sec="2" anchor="IDToken" /> の例）。
+
+```json
+{
+  "iss": "https://server.example.com",
+  "sub": "24400320",
+  "aud": "s6BhdRkqt3",
+  "nonce": "n-0S6_WzA2Mj",
+  "exp": 1311281970,
+  "iat": 1311280970,
+  "auth_time": 1311280969,
+  "acr": "urn:mace:incommon:iap:silver"
+}
+```
+
+`iss`（発行者）・`sub`（ユーザー）・`aud`（宛先）・`exp`（有効期限）・`iat`（発行時刻）は必須のクレームです。RP は ID トークンを必ず検証します（MUST、<Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" />）。
+
+### UserInfo エンドポイント
+
+UserInfo エンドポイントは、アクセストークン（Bearer トークン）を示すとユーザーのクレームを JSON で返す API です（<Spec id="oidc-core" sec="5.3" anchor="UserInfo" />）。
+
+```http
+GET /userinfo HTTP/1.1
+Host: op.example
+Authorization: Bearer SlAV32hkKG
+```
+
+```json
+{
+  "sub": "248289761001",
+  "name": "Jane Doe",
+  "email": "janedoe@example.com",
+  "picture": "http://example.com/janedoe/me.jpg"
+}
+```
+
+認可コードフローのようにアクセストークンが発行される場合、`profile` や `email` スコープで要求したクレームは UserInfo エンドポイントから返ります（<Spec id="oidc-core" sec="5.4" anchor="ScopeClaims" />。実際には ID トークンにも入れる OP が多くあります）。
+
+<Aside type="caution" title="UserInfo の sub は必ず照合する">
+UserInfo レスポンスの `sub` は、ID トークンの `sub` と**完全一致することを確認しなければならず**、一致しなければレスポンスの値を使ってはいけません（MUST、<Spec id="oidc-core" sec="5.3.2" anchor="UserInfoResponse" />）。仕様はその理由として、トークンのすり替え攻撃によって UserInfo レスポンスが ID トークンのユーザーのものとは限らないことを挙げています。UserInfo を呼ぶだけでログインさせる実装は、前述の「OAuth でログイン」と同じ問題を抱えます。
+</Aside>
+
+## 3 つのフロー
+
+フローは、認証リクエストの `response_type` で決まります（<Spec id="oidc-core" sec="3" anchor="Authentication" />）。
+
+| フロー | `response_type` | トークンが返る場所 | トークンがブラウザに露出しない | クライアント認証 |
+|---|---|---|---|---|
+| 認可コードフロー | `code` | すべてトークンエンドポイント | する | できる |
+| Implicit フロー | `id_token` / `id_token token` | すべて認可エンドポイント（URL のフラグメント） | しない | できない |
+| Hybrid フロー | `code id_token` など | 両方 | しない | できる |
+
+（<Spec id="oidc-core" sec="3" anchor="Authentication" /> の表を要約。この表自体は規範ではなく、フロー選択の目安として載っているものです。）
+
+**新しく作るアプリは認可コードフロー（+ PKCE）を使ってください。** Core 1.0 は 2014 年に策定された仕様で、ブラウザ上で動くアプリなどの public client には Implicit フローが適している場合がある、と書かれています（<Spec id="oidc-core" sec="15.4" anchor="RPMTI" />）。その後の <Spec id="rfc9700" sec="2.1.2" /> は、アクセストークンを認可レスポンスで発行する response type（`id_token token` を含む）を、トークンの注入や漏えいへの対策がとられていない限り使うべきでない（SHOULD NOT）としています。また public client（シークレットを持てない SPA やネイティブアプリ）は認可コードフローで PKCE を使わなければなりません（MUST、<Spec id="rfc9700" sec="2.1.1" />）。
+
+Hybrid フローは、ID トークンを認可レスポンスでいち早く受け取りたいなど特殊な事情があるときのものです。このサイトでは扱いません。
+
+## 標準クレーム
+
+OpenID Connect は、ユーザーの属性を表す標準クレームを定めています（<Spec id="oidc-core" sec="5.1" anchor="StandardClaims" />）。主なものを挙げます。
+
+| クレーム | 型 | 意味 |
+|---|---|---|
+| `sub` | 文字列 | OP におけるユーザーの識別子 |
+| `name` | 文字列 | 表示用の氏名 |
+| `given_name` / `family_name` | 文字列 | 名 / 姓 |
+| `preferred_username` | 文字列 | ユーザーが RP で呼ばれたい短い名前（例: `j.doe`）。**一意であることを当てにしてはいけない**（MUST NOT） |
+| `email` | 文字列 | ユーザーが希望するメールアドレス。**一意であることを当てにしてはいけない**（MUST NOT） |
+| `email_verified` | 真偽値 | OP が、確認した時点でそのアドレスがユーザーの管理下にあることを確かめる手段を講じたか。確かめ方は OP の信頼の枠組みや契約による |
+| `picture` | 文字列 | プロフィール画像の URL |
+| `locale` | 文字列 | 言語・地域（例: `ja-JP`） |
+| `phone_number` / `phone_number_verified` | 文字列 / 真偽値 | 電話番号と、その確認状況 |
+| `updated_at` | 数値 | 情報が最後に更新された時刻 |
+
+OP は要求されたクレームを返さないこともあり、それはエラーではありません（<Spec id="oidc-core" sec="5.3.2" anchor="UserInfoResponse" />）。
+
+## ユーザーは (iss, sub) で識別する
+
+ログインしたユーザーをアプリのアカウントと結びつけるとき、キーにしてよいのは **`iss` と `sub` の組だけ**です。<Spec id="oidc-core" sec="5.7" anchor="ClaimStability" /> は次のように定めています。
+
+- `sub` は issuer の中で一意で、別のユーザーに再割り当てされない。そのため `iss` と `sub` の組だけが、ユーザーの一意な識別子として保証される。
+- それ以外のクレームには、時間がたっても変わらないこと・ユーザー間で重複しないことの保証がない。たとえば issuer は、同じメールアドレスを時期を変えて別のユーザーに使ってよく（MAY）、あるユーザーのメールアドレスは変わりうる（MAY）。
+- したがって `email`・`phone_number`・`preferred_username`・`name` などをユーザーの一意な識別子として使ってはいけない（MUST NOT）。ID トークンから得たものでも UserInfo から得たものでも同じ。
+
+`sub` だけでなく `iss` も必要なのは、`sub` が「その OP の中で」一意なだけだからです。別の OP が同じ `sub` を別人に割り当てていても不思議はありません。issuer のパスも issuer 識別子の一部で、`https://example.com` の `sub` "1234" と `https://example.com/sales` の `sub` "1234" は別のユーザーです（<Spec id="oidc-core" sec="16.15" anchor="IssuerIdentifier" />）。
+
+### 攻撃シナリオ: メールアドレスでアカウントを結びつける
+
+あるアプリが「Google でログイン」と「別の OP でログイン」の両方に対応し、**メールアドレスが一致したら同じアカウント**としてログインさせているとします。
+
+1. 攻撃者は、メールアドレスの所有確認をしない（またはユーザーがメールアドレスを自由に設定できる）OP で、被害者のメールアドレス `victim@example.com` を名乗るアカウントを作る。
+2. その OP でアプリにログインする。ID トークンの `email` は `victim@example.com`。
+3. アプリはメールアドレスで既存アカウントを探し、被害者のアカウントでログインさせてしまう。
+
+`email_verified` が `true` でも安心はできません。何をもって「確認済み」とするかは OP ごとの信頼の枠組みや契約によります（<Spec id="oidc-core" sec="5.1" anchor="StandardClaims" />）。単一の OP しか使わない場合でも、組織のメールアドレスが退職者から新しい人に再割り当てされると、新しい人が前任者のアカウントに入れてしまいます。
+
+<Aside type="tip" title="このサイトのおすすめ">
+- ユーザーのテーブルに `(issuer, subject)` の列を作り、組に UNIQUE 制約を付ける。
+- `email` や `name` は表示や連絡のための「属性」として保存し、ログインのたびに更新してよい。
+- 既存のアカウントに別の OP を結びつける（アカウントリンク）のは、ユーザーが**すでにログインした状態で**明示的に操作したときだけにする。
+</Aside>
+
+OP によっては、RP ごとに異なる `sub` を返す **pairwise** 方式を使います（<Spec id="oidc-core" sec="8" anchor="SubjectIDTypes" />）。ユーザーの行動を RP 間で突き合わせられないようにするためです。自社の複数のアプリで同じユーザーの `sub` が一致すると思い込まないでください。
+
+## Discovery と動的クライアント登録
+
+RP が OP を使うには、認可エンドポイント・トークンエンドポイント・公開鍵の場所などを知る必要があります。
+
+**Discovery**（<Spec id="oidc-discovery" />）では、OP が issuer 識別子に `/.well-known/openid-configuration` を付けた URL で、自分の設定（メタデータ）を JSON で公開します（<Spec id="oidc-discovery" sec="4" anchor="ProviderConfig" />）。RP は issuer 識別子さえ設定しておけば、エンドポイントや公開鍵の場所（`jwks_uri`）を自動で取得できます。ただし、取得したメタデータの `issuer` が設定した issuer 識別子と完全一致することの確認が欠かせません。詳しくは [Discovery と鍵のローテーション](../discovery/) で解説します。
+
+メールアドレスなどから OP そのものを探す仕組み（WebFinger を使う Issuer Discovery）もありますが、省略可能（OPTIONAL）です（<Spec id="oidc-discovery" sec="2" anchor="IssuerDiscovery" />）。「Google でログイン」のように使う OP が決まっているアプリでは使いません。
+
+**動的クライアント登録**（<Spec id="oidc-registration" />）は、RP が自分のメタデータ（リダイレクト URI など）を OP の登録エンドポイントに送って、`client_id` を発行してもらう仕組みです（<Spec id="oidc-registration" sec="3" anchor="ClientRegistration" />）。多くのアプリは、OP の管理画面で事前に登録する（静的な登録）ので、使うことは少ないでしょう。
+
+## よくある間違い
+
+- **アクセストークンや `/me` API の結果でユーザーを特定する。** ID トークンを検証して `iss` と `sub` を得てください。
+- **ID トークンを API へのアクセスに使う。** ID トークンの `aud` は RP（`client_id`）であり、API に宛てたものではありません。API を呼ぶにはアクセストークンを使います。
+- **`nonce` を検証しない。** ライブラリが検証してくれるとは限りません。たとえば Go の `go-oidc` は検証しません（[Go の Web アプリに OpenID Connect でログインを組み込む](../../../guides/client/oidc-login-go/)）。
+- **メールアドレスでアカウントを特定・統合する。** 上で説明したとおり、乗っ取りの原因になります。
+- **Discovery で取得したメタデータの `issuer` を確認しない。** なりすました OP の鍵を信用することになります。
+- **UserInfo の `sub` を ID トークンの `sub` と照合しない。**
+
+## まとめ
+
+- OAuth 2.0 は認可、OpenID Connect は認証。アクセストークンは「誰がどのアプリにログインしたか」を安全に伝えない。
+- OpenID Connect は、RP に宛てた署名付きの ID トークンで認証結果を伝える。`aud`・`iss`・`nonce`・署名の検証で、トークンのすり替えを防ぐ。
+- 新しいアプリは認可コードフロー（+ PKCE）を使い、`scope` に `openid` を含め、`nonce` を付ける。
+- ユーザーは `(iss, sub)` で識別する。メールアドレスは識別子にしない。
+
+## 次に読む
+
+- [ID トークンの検証](../id-token/): 検証手順を 1 つずつ、攻撃シナリオとコードで
+- [Discovery と鍵のローテーション](../discovery/): メタデータの取得、issuer の検証、公開鍵の更新への追従
+- [Go の Web アプリに OpenID Connect でログインを組み込む](../../../guides/client/oidc-login-go/): `go-oidc` を使った実装手順

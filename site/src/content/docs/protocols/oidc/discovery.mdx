@@ -1,0 +1,226 @@
+---
+title: Discovery と鍵のローテーション
+description: RP は OP のエンドポイントと公開鍵をどこから得て、何を確認してから信用するのか。OpenID Connect Discovery の issuer 検証、jwks_uri からの鍵の取得、署名鍵のローテーションへの追従とキャッシュを、攻撃シナリオと動くコードで解説する。
+sidebar:
+  order: 3
+specs: [oidc-discovery, oidc-core, oidc-rpinitiated, rfc8414, rfc7517]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+ID トークンを検証するには、RP は「どの OP を信頼するか（issuer 識別子）」と「その OP の公開鍵」を知っている必要があります。**OpenID Connect Discovery** は、OP が自分のエンドポイントや公開鍵の場所を JSON で公開する仕組みです（<Spec id="oidc-discovery" />）。
+
+便利な反面、取得したメタデータをそのまま信用すると、攻撃者の鍵で署名された ID トークンを受け入れかねません。この記事では、RP が Discovery の結果を**どう確かめてから**使うのか、そして OP が署名鍵を入れ替えたときに RP がどう追従するのかを見ていきます。
+
+<Aside type="tip" title="この記事で分かること">
+- `/.well-known/openid-configuration` の取得方法と、メタデータに入っているもの
+- メタデータの `issuer` を完全一致で確認しなければならない理由（なりすまし攻撃）
+- `jwks_uri` から公開鍵を取得し、鍵のローテーションに追従する方法
+- メタデータと公開鍵のキャッシュの考え方
+</Aside>
+
+## 信頼の連鎖
+
+RP が ID トークンを信用できるのは、次の連鎖がすべてつながっているときだけです。
+
+```mermaid
+flowchart TD
+    A["RP の設定にある issuer 識別子<br/>https://op.example"] -->|"issuer + /.well-known/openid-configuration<br/>を TLS で取得（証明書を検証）"| B["OP メタデータ"]
+    B -->|"metadata.issuer == 設定の issuer<br/>（完全一致）"| C["jwks_uri などのエンドポイント"]
+    C -->|"jwks_uri を TLS で取得"| D["OP の公開鍵（JWK Set）"]
+    D -->|"署名を検証"| E["ID トークン"]
+    A -->|"iss == 設定の issuer<br/>（完全一致）"| E
+```
+
+出発点は **RP が自分で設定した issuer 識別子**です。ここから TLS と完全一致の比較を順にたどって、公開鍵と ID トークンの正しさを確かめます。どこか 1 か所でも確認を省くと、連鎖が切れます。
+
+## issuer 識別子
+
+issuer 識別子は OP を識別する URL で、`https` スキームを使い、スキーム・ホスト・（任意で）ポートとパスを含み、クエリとフラグメントを含みません（<Spec id="oidc-core" sec="1.2" anchor="Terminology" />）。大文字小文字を区別し、**パスも識別子の一部**です。1 つのホストで複数の issuer を運用することもでき（マルチテナントなど）、`https://example.com` と `https://example.com/sales` は別の issuer です（<Spec id="oidc-core" sec="16.15" anchor="IssuerIdentifier" />）。
+
+RP は使う OP の issuer 識別子を、設定ファイルや環境変数で**事前に決めて**おきます。ユーザーの入力からメールアドレスのドメインをもとに OP を探す仕組み（WebFinger による Issuer Discovery）も定義されていますが、省略可能（OPTIONAL）で、事前に issuer が分かっていれば使いません（<Spec id="oidc-discovery" sec="2" anchor="IssuerDiscovery" />）。
+
+## メタデータの取得
+
+<Steps>
+
+1. **URL を組み立てる。** Discovery に対応する OP は、issuer 識別子に `/.well-known/openid-configuration` を連結したパスで JSON を公開しなければなりません（MUST、<Spec id="oidc-discovery" sec="4" anchor="ProviderConfig" />）。issuer にパスがある場合、末尾の `/` を取り除いてから連結します（MUST、<Spec id="oidc-discovery" sec="4.1" anchor="ProviderConfigurationRequest" />）。
+
+   | issuer 識別子 | メタデータの URL |
+   |---|---|
+   | `https://example.com` | `https://example.com/.well-known/openid-configuration` |
+   | `https://example.com/issuer1` | `https://example.com/issuer1/.well-known/openid-configuration` |
+
+2. **HTTP GET で取得する**（MUST、<Spec id="oidc-discovery" sec="4.1" anchor="ProviderConfigurationRequest" />）。TLS のサーバー証明書の検証は必須です（MUST、<Spec id="oidc-discovery" sec="7.2" anchor="Impersonation" />）。
+
+3. **レスポンスを確認する。** 成功レスポンスは `200 OK` で、`application/json` の JSON オブジェクトです（MUST、<Spec id="oidc-discovery" sec="4.2" anchor="ProviderConfigurationResponse" />）。
+
+4. **`issuer` を照合する**（次の節で詳しく説明します）。
+
+</Steps>
+
+学習用実装では、この手順を次のように書いています。
+
+<GoCode file="learn/oidc/discovery.go" region="discover" />
+
+<Aside type="caution" title="OAuth 2.0 のメタデータとはパスの付け方が違う">
+OAuth 2.0 の認可サーバーメタデータ（<Spec id="rfc8414" />）は、パスのある issuer では `/.well-known/...` を**パスの前に**挿入します（例: `https://example.com/.well-known/oauth-authorization-server/issuer1`）。OpenID Connect Discovery は**パスの後ろに**連結します。パスのない issuer では両者は同じになりますが、マルチテナントの OP では違いが出ます（<Spec id="rfc8414" sec="5" />）。
+</Aside>
+
+### メタデータに入っているもの
+
+レスポンスの例です（<Spec id="oidc-discovery" sec="4.2" anchor="ProviderConfigurationResponse" /> の例から抜粋）。
+
+```json
+{
+  "issuer": "https://server.example.com",
+  "authorization_endpoint": "https://server.example.com/connect/authorize",
+  "token_endpoint": "https://server.example.com/connect/token",
+  "userinfo_endpoint": "https://server.example.com/connect/userinfo",
+  "jwks_uri": "https://server.example.com/jwks.json",
+  "end_session_endpoint": "https://server.example.com/connect/end_session",
+  "scopes_supported": ["openid", "profile", "email", "address", "phone", "offline_access"],
+  "response_types_supported": ["code", "code id_token", "id_token", "id_token token"],
+  "subject_types_supported": ["public", "pairwise"],
+  "id_token_signing_alg_values_supported": ["RS256", "ES256", "HS256"],
+  "token_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt"],
+  "claims_supported": ["sub", "iss", "auth_time", "acr", "name", "email", "email_verified"]
+}
+```
+
+主なメタデータ（<Spec id="oidc-discovery" sec="3" anchor="ProviderMetadata" />）:
+
+| メタデータ | 必須 | 意味 |
+|---|---|---|
+| `issuer` | 必須 | OP が自分の issuer 識別子だと主張する URL |
+| `authorization_endpoint` | 必須 | 認可エンドポイント（`https` 必須） |
+| `token_endpoint` | Implicit フローだけの OP 以外は必須 | トークンエンドポイント（`https` 必須） |
+| `userinfo_endpoint` | 推奨 | UserInfo エンドポイント（`https` 必須） |
+| `jwks_uri` | 必須 | OP の公開鍵（JWK Set）の URL（`https` 必須） |
+| `registration_endpoint` | 推奨 | 動的クライアント登録のエンドポイント |
+| `scopes_supported` | 推奨 | 対応するスコープ。`openid` には必ず対応する |
+| `response_types_supported` | 必須 | 対応する `response_type` |
+| `subject_types_supported` | 必須 | `public` / `pairwise` |
+| `id_token_signing_alg_values_supported` | 必須 | ID トークンの署名アルゴリズム。`RS256` を必ず含む |
+| `token_endpoint_auth_methods_supported` | 任意 | クライアント認証方式。省略時は `client_secret_basic` |
+| `claims_supported` | 推奨 | 提供できる可能性のあるクレーム |
+
+ほかの仕様が定義するメタデータも入ります。たとえば `end_session_endpoint` は RP-Initiated Logout（<Spec id="oidc-rpinitiated" sec="2.1" anchor="OPMetadata" />）、`code_challenge_methods_supported` は <Spec id="rfc8414" sec="2" /> で定義されています。
+
+## issuer の検証（なりすまし対策）
+
+取得したメタデータの `issuer` は、取得に使った issuer 識別子（`/.well-known/openid-configuration` の前に付けた URL）と**同一でなければなりません**（MUST）。また、この OP が発行する ID トークンの `iss` とも同一でなければなりません（MUST）。検証に失敗したら、その情報を必要とする処理はすべて中止し、検証に失敗した情報を使ってはいけません（MUST、<Spec id="oidc-discovery" sec="4.3" anchor="ProviderConfigurationValidation" />）。
+
+### 攻撃シナリオ: OP のなりすまし
+
+<Spec id="oidc-discovery" sec="7.2" anchor="Impersonation" /> は 2 つの攻撃を挙げています。
+
+1. **中間者攻撃・DNS の乗っ取り。** RP がメタデータを取得するときに TLS 証明書を検証しないと、攻撃者のサーバーが偽のメタデータ（攻撃者のエンドポイントと鍵）を返せます。RP は攻撃者の鍵で署名された ID トークンを受け入れ、攻撃者は**その OP でログインできる既存ユーザー全員のアカウント**にアクセスできてしまいます。
+2. **issuer を名乗る偽のメタデータ。** 攻撃者が自分のサーバーで、正規の OP の issuer 識別子を `issuer` に書き、エンドポイントと署名鍵は自分のものにしたメタデータを公開します。RP がこれを受け入れると、攻撃者はその OP として ID トークンを発行できます。
+
+対策として、RP は TLS 証明書を検証し（MUST）、さらに**取得に使った issuer 識別子・メタデータの `issuer`・ID トークンの `iss` の 3 つが完全一致すること**を確かめなければなりません（MUST）。2 つ目の攻撃では、攻撃者のサーバーの URL（取得に使った URL）と、メタデータが名乗る `issuer` が一致しないので拒否できます。
+
+<GoCode file="learn/oidc/discovery_test.go" region="attack-impersonation" />
+
+<Aside type="caution" title="「正規化してから比較」はしない">
+末尾のスラッシュだけが違う場合（`https://op.example` と `https://op.example/`）も不一致です。設定した issuer がメタデータの `issuer` と食い違うなら、比較を緩めるのではなく、設定の方を OP のドキュメントどおりに直してください。Go の `go-oidc` も完全一致で比較し、不一致なら `*oidc.IssuerMismatchError` を返します。一部の OP の仕様外の挙動に合わせるために比較を省く `InsecureIssuerURLContext` という機能もありますが、名前のとおり安全ではありません。
+</Aside>
+
+検証に通ったメタデータから、ID トークンの検証器を作ります。署名アルゴリズムの許可リストは、OP が宣言したもののうち、RP が非対称鍵で検証できるものに限ります。OP が `none` や `HS256` を宣言していても、許可リストには入れません。
+
+<GoCode file="learn/oidc/discovery.go" region="new-validator" />
+
+## 公開鍵の取得（jwks_uri）
+
+`jwks_uri` は OP の JWK Set（<Spec id="rfc7517" sec="5" />）の URL で、RP が OP の署名を検証するための鍵が入っています（<Spec id="oidc-discovery" sec="3" anchor="ProviderMetadata" />）。
+
+- `https` でなければならない（MUST）。
+- 署名用の鍵と暗号化用の鍵の両方を載せるなら、すべての鍵に `use` パラメータが必須。
+- 秘密鍵や共通鍵（symmetric key）を含んではならない（MUST NOT）。
+
+OP が非対称鍵で署名する場合、署名に使う秘密鍵は JWK Set で公開した公開鍵に対応していなければならず、**JWK Set に複数の鍵があるなら JWS ヘッダに `kid` を入れなければなりません**（MUST、<Spec id="oidc-core" sec="10.1" anchor="Signing" />）。RP は `kid` を手がかりに検証に使う鍵を選びます。
+
+## 鍵のローテーション
+
+OP は署名鍵を定期的に、あるいは漏えいの疑いがあるときに入れ替えます。<Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> は、次の方法を説明しています。
+
+- OP は鍵を `jwks_uri` の JWK Set で公開し、各メッセージの JWS ヘッダに署名鍵の `kid` を入れる。
+- 新しい鍵を JWK Set に定期的に追加し、好きなときにその鍵で署名を始める。切り替えは `kid` で RP に伝わる。
+- RP は、**見慣れない `kid` を見たら `jwks_uri` から鍵を取り直す**。
+- JWK Set には、最近退役させた署名鍵を、移行のために適当な期間残しておくべき（SHOULD）。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as OP
+    participant J as jwks_uri
+    participant RP as RP
+
+    Note over J: JWK Set = {key-1}
+    OP->>RP: ID トークン (kid=key-1)
+    RP->>J: 初回は取得してキャッシュ
+    Note over OP,J: 新しい鍵 key-2 を追加<br/>JWK Set = {key-1, key-2}
+    OP->>RP: ID トークン (kid=key-2)
+    Note over RP: key-2 を知らない
+    RP->>J: 取り直す
+    J-->>RP: {key-1, key-2}
+    Note over RP: key-2 で検証できる
+    OP->>RP: 切り替え前に発行された<br/>ID トークン (kid=key-1)
+    Note over RP: key-1 は残っているので検証できる
+    Note over OP,J: しばらくして key-1 を削除
+```
+
+学習用実装では、`kid` による取り直しとキャッシュを [JWT / JOSE の学習用実装](https://github.com/kyosu-1/authx/tree/main/learn/jose)（`jose.KeySetCache`）に任せ、OpenID Connect 側では「どこから取るか」だけを決めています。
+
+<GoCode file="learn/oidc/discovery.go" region="remote-keyset" />
+
+テストでは、OP が鍵を追加して署名を切り替えたときに、RP が 1 回だけ取り直して検証できることを確かめています。
+
+<GoCode file="learn/oidc/discovery_test.go" region="rotation-test" />
+
+## キャッシュの考え方
+
+Discovery と Core は、メタデータや JWK Set をどれくらいキャッシュすべきかを定めていません。以下はこのサイトのおすすめです。
+
+| 対象 | おすすめ | 理由 |
+|---|---|---|
+| メタデータ | 起動時に取得し、1 日 1 回程度更新する。取得や `issuer` の検証に失敗したら、前回の値を使い続けてアラートを出す | エンドポイントはめったに変わらない。取得のたびに OP に問い合わせると、OP の障害がそのままログイン障害になる |
+| JWK Set | 一定時間（例: 1 時間）キャッシュする | 毎回取得すると遅く、OP に負荷がかかる |
+| 知らない `kid` | キャッシュがあっても取り直す。ただし間隔を空ける（例: 1 分に 1 回まで） | ローテーションに追従するため。でたらめな `kid` を大量に送られても OP への問い合わせが増幅されないように |
+| 取得の失敗 | 前回の JWK Set を使い続ける | OP の一時的な障害でログインできなくなるのを避ける |
+| 時間による失効 | 知っている `kid` でも、キャッシュの期限が来たら取り直す | OP が漏えいした鍵を JWK Set から外したとき、いずれ気づけるように |
+
+最後の点は見落とされがちです。「知らない `kid` を見たときだけ取り直す」実装は、OP が鍵を**削除**しても気づきません。漏えいした鍵で署名されたトークンを、キャッシュに残った鍵で受け入れ続けてしまいます。
+
+<Aside type="note" title="go-oidc の場合">
+Go の `go-oidc`（v3.21.0）の `RemoteKeySet` は、キャッシュした鍵で検証できなかったときに `jwks_uri` から取り直します（同時に複数の取り直しが起きないようにまとめます）。時間の経過でキャッシュを捨てたり、取り直しの間隔を制限したりはしません。鍵のキャッシュは `Provider` ごとに持たれ、そこから作った検証器が共有します。鍵の削除にすばやく追従したい場合は、`Provider`（と検証器）を定期的に作り直すなどの工夫が必要です。
+</Aside>
+
+<Aside type="caution" title="新しい鍵は使い始める前に公開する">
+RP が取り直しの間隔を制限していると、OP が鍵を JWK Set に追加した直後にその鍵で署名を始めた場合、少しの間だけ検証に失敗する RP が出ます。<Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> は「新しい鍵を JWK Set に定期的に追加し、好きなときにその鍵で署名を始める」としか書いていませんが、このサイトでは、OP 側は新しい鍵を先に JWK Set に追加し、RP のキャッシュに行き渡るだけの時間をおいてから署名に使うことをおすすめします（OP を作る側の注意点です）。
+</Aside>
+
+## よくある間違い
+
+- **メタデータの `issuer` を確認しない。** なりすました OP の鍵とエンドポイントを使うことになります。
+- **issuer を正規化（末尾のスラッシュを取るなど）してから比較する。**
+- **TLS 証明書の検証を無効にした HTTP クライアントで取得する。** 開発環境の設定が本番に紛れ込む事故が多い箇所です。
+- **ID トークンの `jku` ヘッダや、ログイン時のパラメータから鍵の場所を決める。** 鍵の場所は検証済みのメタデータの `jwks_uri` だけです。
+- **ID トークンを検証するたびにメタデータや JWK Set を取得する。**
+- **知らない `kid` のたびに無制限に JWK Set を取り直す。**
+
+## まとめ
+
+- 出発点は RP が自分で設定した issuer 識別子。メタデータの `issuer` と ID トークンの `iss` が、それと完全一致することを確かめる。
+- メタデータと JWK Set は TLS で取得し、証明書を検証する。
+- 知らない `kid` を見たら `jwks_uri` から取り直す。ただし間隔を制限し、時間によるキャッシュの失効も設ける。
+
+## 次に読む
+
+- [ID トークンの検証](../id-token/): 取得した鍵と issuer を使った検証の手順
+- [Go の Web アプリに OpenID Connect でログインを組み込む](../../../guides/client/oidc-login-go/): `go-oidc` の `NewProvider` と `Verifier` の使い方
+- 学習用実装の全体: [`learn/oidc`](https://github.com/kyosu-1/authx/tree/main/learn/oidc)

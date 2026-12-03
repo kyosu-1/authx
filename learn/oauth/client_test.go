@@ -166,16 +166,18 @@ func TestFlow_Success(t *testing.T) {
 }
 
 // #region injection-test
-// 攻撃者が自分のセッションで得たコードを被害者のセッションに注入しても、
-// 被害者の code_verifier では交換できない（RFC 9700 §4.5, §4.5.3.1）。
+// 攻撃者が被害者の認可コードを盗み、自分で始めたログインのコールバックに注入しても、
+// 攻撃者のセッションの code_verifier では交換できない（RFC 9700 §4.5, §4.5.3.1）。
 func TestFlow_CodeInjectionIsBlockedByPKCE(t *testing.T) {
 	as, cfg := setup(t)
-	attackerTx, _ := NewTransaction()
-	attackerURL, _ := cfg.AuthCodeURL(attackerTx)
-	stolen := as.authorize(attackerURL).Get("code")
-
+	// 被害者のログインで発行された認可コード（被害者の code_challenge に結び付いている）
 	victimTx, _ := NewTransaction()
-	_, err := cfg.Exchange(context.Background(), stolen, victimTx)
+	victimURL, _ := cfg.AuthCodeURL(victimTx)
+	stolen := as.authorize(victimURL).Get("code")
+
+	// 攻撃者は自分のブラウザでログインを始め、盗んだコードを送り込む
+	attackerTx, _ := NewTransaction()
+	_, err := cfg.Exchange(context.Background(), stolen, attackerTx)
 	var te *TokenError
 	if !errors.As(err, &te) || te.Code != "invalid_grant" {
 		t.Fatalf("err = %v, want invalid_grant", err)

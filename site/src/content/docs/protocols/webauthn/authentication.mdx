@@ -1,0 +1,300 @@
+---
+title: 認証（アサーションの検証）
+description: パスキーでのログインで RP がすべき検証（WebAuthn Level 3 §7.2 の 25 の手順）を、ユーザー名なしのログイン、ユーザーハンドル、conditional mediation（自動入力でのパスキー）、署名カウンタ、BE/BS フラグの扱いと一緒に解説する。
+sidebar:
+  order: 3
+specs: [webauthn]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+**認証**（authentication ceremony）は、登録済みのクレデンシャルの秘密鍵で challenge に署名してもらい、保存しておいた公開鍵で検証する手続きです。署名を検証するだけなら簡単ですが、WebAuthn Level 3 は §7.2 に 25 の手順を定めており（<Spec id="webauthn" sec="7.2" anchor="sctn-verifying-assertion" />）、その多くは「署名は正しいが、受け入れてはいけない応答」を見分けるためのものです。
+
+<Aside type="tip" title="この記事で分かること">
+- ユーザー名を聞かないログイン（discoverable credential）で、ユーザーをどう特定するか
+- §7.2 の 25 の検証手順と、それぞれが防いでいること
+- ユーザー名欄の自動入力にパスキーを出す conditional mediation の仕組み
+- 署名カウンタの正しい解釈（0 のままの認証器、増えなかったときの扱い）
+- BE/BS フラグと uvInitialized の更新
+</Aside>
+
+登録の手順は [登録（クレデンシャルの作成）](../registration/) で説明しています。
+
+## 全体の流れ
+
+パスキーでのログインには、大きく 2 つの始め方があります。
+
+- **ユーザー名なし**（discoverable credential を使う）: `allowCredentials` を空にして `get()` を呼ぶ。ユーザーは認証器が表示するアカウントの一覧から選ぶ
+- **ユーザー名あり**: 先にユーザー名などでアカウントを特定し、そのアカウントの credential ID を `allowCredentials` に並べて `get()` を呼ぶ
+
+次の図は、ユーザー名なしで、ユーザー名欄の自動入力候補にパスキーを出す場合（conditional mediation）の流れです。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as ユーザー
+    participant B as ブラウザ
+    participant A as 認証器
+    participant S as RP のサーバー
+
+    B->>S: ログイン画面を開く・ログインを開始
+    Note over S: challenge を生成してセッションに保存
+    S-->>B: PublicKeyCredentialRequestOptions<br/>(allowCredentials は空)
+    B->>B: navigator.credentials.get({ mediation: "conditional", publicKey })
+    Note over B: すぐには何も表示しない
+    U->>B: ユーザー名欄をクリック
+    B-->>U: 自動入力の候補にパスキーを表示
+    U->>B: パスキーを選ぶ
+    B->>A: 署名を依頼（RP ID、SHA-256(clientDataJSON)）
+    A->>U: ユーザー検証（指紋、PIN など）
+    U->>A: 承認
+    A-->>B: authenticatorData、signature、userHandle
+    B->>S: clientDataJSON + authenticatorData + signature + userHandle
+    Note over S: userHandle でアカウントを探し<br/>§7.2 の手順で検証
+    S-->>B: ログイン完了（セッション Cookie）
+```
+
+## オプション
+
+`navigator.credentials.get()` に渡すオプション（`PublicKeyCredentialRequestOptions`、<Spec id="webauthn" sec="5.5" anchor="dictionary-assertion-options" />）は、登録より単純です。
+
+```json
+{
+  "publicKey": {
+    "challenge": "ZyfbQZeZCz7AF2P18mqVUU7TOD_JHwLlzqbmNSyLbZo",
+    "rpId": "example.com",
+    "allowCredentials": [],
+    "userVerification": "preferred",
+    "timeout": 600000
+  },
+  "mediation": "conditional"
+}
+```
+
+| メンバー | 意味 | 仕様が求めること |
+|---|---|---|
+| `challenge` | 認証器が署名に含める乱数 | 必須のメンバー。登録と同じく、サーバーで乱数を生成して保存する（<Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" />） |
+| `rpId` | RP ID | クライアントは、RP のオリジンがこの RP ID のスコープに合うか確かめなければならない（MUST）。認証器は、クレデンシャルの RP ID と完全に一致するか確かめなければならない（MUST） |
+| `allowCredentials` | 使ってよいクレデンシャルのリスト | ユーザーを特定済みなら、そのアカウントのクレデンシャルを並べるべき（SHOULD。通常はすべて）。特定していなければ空にしてよく（MAY）、その場合は discoverable credential だけが使われる |
+| `userVerification` | ユーザー検証を求めるか | 既定は `preferred` |
+| `timeout` | 待ち時間（ミリ秒） | ヒント。§15.1 の推奨範囲は 300000〜600000（5〜10 分）（<Spec id="webauthn" sec="15.1" anchor="sctn-timeout-recommended-range" />） |
+
+## 応答の中身
+
+`get()` が返す `response`（`AuthenticatorAssertionResponse`）には次のものが入っています。
+
+| 名前 | 内容 |
+|---|---|
+| `clientDataJSON` | ブラウザが作る JSON。`type` は `"webauthn.get"` |
+| `authenticatorData` | authenticator data。登録と違って AT フラグは立たず（MUST NOT、<Spec id="webauthn" sec="6.1" anchor="sctn-authenticator-data" />）、公開鍵は入っていない |
+| `signature` | `authenticatorData` と `SHA-256(clientDataJSON)` を連結したものへの署名 |
+| `userHandle` | 登録時の `user.id`。discoverable credential なら返ってくる |
+
+署名対象に `clientDataJSON` のハッシュが入っているので、origin や challenge を書き換えると署名が合わなくなります。`authenticatorData` も署名対象なので、UV フラグを後から立てるといった改ざんもできません。
+
+## RP の検証手順（§7.2）
+
+<Spec id="webauthn" sec="7.2" anchor="sctn-verifying-assertion" /> の手順を、まとまりごとに見ていきます。
+
+### 手順 1〜4: ブラウザでの呼び出し
+
+| 手順 | 内容 |
+|---|---|
+| 1 | `options` を組み立てる |
+| 2 | `navigator.credentials.get(options)` を呼ぶ |
+| 3 | `response` が `AuthenticatorAssertionResponse` でなければ中止する |
+| 4 | `getClientExtensionResults()` で拡張の結果を得る |
+
+### 手順 5〜6: クレデンシャルとユーザーの特定
+
+| 手順 | 確かめること |
+|---|---|
+| 5 | `allowCredentials` が空でなければ、使われたクレデンシャルがその中にある |
+| 6 | 認証しようとしているユーザーを特定し、クレデンシャルレコードを得る（下の 2 通り） |
+
+手順 6 は、セレモニーの前にユーザーを特定していたかどうかで分かれます。
+
+| 場合 | 確かめること |
+|---|---|
+| **特定済み**（ユーザー名入力、Cookie など） | そのアカウントに、`id` が `credential.rawId` と等しいレコードがある。`userHandle` が返ってきていれば、アカウントのユーザーハンドルと等しい |
+| **未特定**（ユーザー名なしのログイン） | `userHandle` が**返ってきている**。`userHandle` が示すアカウントに、`id` が `credential.rawId` と等しいレコードがある |
+
+ここで大事なのは、**「このクレデンシャルは、このアカウントのものか」を必ず確かめる**ことです。credential ID だけでレコードを探して署名を検証し、`userHandle` が指す別のアカウントでログインさせてしまうと、自分のパスキーで他人のアカウントにログインできてしまいます。
+
+<GoCode file="learn/webauthn/assertion.go" region="assertion-options" />
+
+### 手順 7〜14: clientDataJSON の検証
+
+登録の手順 5〜11 と同じ内容で、`type` だけが `"webauthn.get"` になります。
+
+| 手順 | 確かめること |
+|---|---|
+| 7〜9 | `clientDataJSON` を取り出し、UTF-8 デコードして JSON として解析する |
+| 10 | `type` が `"webauthn.get"` |
+| 11 | `challenge` が、このセレモニーで発行した challenge の base64url と一致 |
+| 12 | `origin` が RP の想定するオリジン（<Spec id="webauthn" sec="13.4.9" anchor="sctn-validating-origin" />） |
+| 13 | `crossOrigin` が `true` なら、RP が他オリジンの iframe 内での利用を想定している |
+| 14 | `topOrigin` があれば、iframe 内での利用を想定していて、親ページのオリジンが想定どおり |
+
+### 手順 15〜19: authenticator data の検証
+
+| 手順 | 確かめること | 補足 |
+|---|---|---|
+| 15 | `rpIdHash` が想定する RP ID の SHA-256 と一致 | FIDO AppID 拡張を使う場合は特別な扱いがある |
+| 16 | UP フラグが立っている | 登録と違い、conditional mediation でも例外はない |
+| 17 | ユーザー検証を必須にしたなら UV フラグが立っている | 下記参照 |
+| 18 | BE が 0 なら BS も 0 | 許されない組み合わせ |
+| 19 | バックアップ状態をポリシーに使うなら、(19.1) レコードの `backupEligible` が真なら BE が立っている、(19.2) 偽なら BE が立っていない、(19.3) RP のポリシーを適用する | BE は作成時に決まり変わらないので、変わっていたらおかしい |
+
+手順 17 について、仕様は「`userVerification` を `required` にした場合に限って、ユーザー検証を必須とすべき（SHOULD）」としています。必須でないなら、UV フラグの値は無視します。`preferred` で始めておいて、サーバー側で「UV がなければ拒否」とするのは、仕様の想定とずれます。UV が必要な操作なら、オプションで `required` を指定してください。
+
+### 手順 20〜21: 署名の検証
+
+| 手順 | 内容 |
+|---|---|
+| 20 | `clientDataJSON` の SHA-256 を計算する |
+| 21 | レコードの `publicKey` で、`authenticatorData || hash` に対する `signature` を検証する |
+
+署名の形式はアルゴリズムで決まります。ECDSA（ES256 など）は ASN.1 DER で符号化された値で、r と s を単純に連結したものではありません（<Spec id="webauthn" sec="6.5.5" anchor="sctn-signature-attestation-types" />）。
+
+<GoCode file="learn/webauthn/cose.go" region="verify-signature" />
+
+### 手順 22: 署名カウンタ
+
+| 手順 | 内容 |
+|---|---|
+| 22 | `authData.signCount` かレコードの `signCount` のどちらかが 0 以外なら比較する。新しい値のほうが大きければ正常。**以下なら、認証器がクローンされた「兆候だが、証明ではない」**。レコードを更新するか、認証を失敗させるかは RP 次第 |
+
+詳しくは後述の「署名カウンタ」で説明します。
+
+### 手順 23〜25: 拡張の処理とレコードの更新
+
+| 手順 | 内容 |
+|---|---|
+| 23 | 拡張の出力を処理する。頼んでいない出力や、出力がない場合に備えなければならない（MUST） |
+| 24 | レコードを新しい値で更新する: (24.1) `signCount` を新しい値に、(24.2) `backupState` を現在の BS に、(24.3) `uvInitialized` が偽なら UV フラグの値に。ただし 24.3 の変更は、UV と同等の追加の認証要素で認可されるべきで（SHOULD）、認可されなければこの手順は飛ばす。RP が追加のセキュリティチェックをするなら、これらの更新はそのチェックの成功後まで遅らせるべき（SHOULD） |
+| 25 | すべて成功したら、ログインを完了する |
+
+学習用実装の検証関数です。コメントの手順番号が仕様の番号です。
+
+<GoCode file="learn/webauthn/assertion.go" region="verify-assertion" />
+
+## ユーザーハンドルと discoverable credential
+
+ユーザー名なしのログインでは、RP は応答の `userHandle` を見て初めて「誰がログインしようとしているか」を知ります。これは登録時に `user.id` として渡した値です。
+
+- `userHandle` は認証器に保存され、ユーザー検証の前に明かされることもある値です。だから登録時に**個人情報を含まない乱数**にしておく必要があります（<Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" />）
+- 応答の `userHandle` は信用せず、**そのアカウントが `rawId` のクレデンシャルを持っているか**を確かめます（手順 6）
+
+discoverable credential にはプライバシー上の利点もあります。ユーザー名から `allowCredentials`（credential ID の一覧）を返す方式では、認証前の第三者にユーザーの credential ID を見せることになります。credential ID の数や長さは、ほかのサイトとの間でユーザーを結びつける手がかりになりえます。仕様は対策の 1 つとして、discoverable credential を使って `allowCredentials` 自体を不要にすることを挙げています（<Spec id="webauthn" sec="14.6.3" anchor="sctn-credential-id-privacy-leak" />）。
+
+ユーザー名を入力させる方式を使う場合は、**存在しないユーザー名にもエラーを返さず**、もっともらしい架空の値でセレモニーを続けるといった対策が挙げられています。そうしないと、「このユーザー名は登録されている」という情報が漏れます（<Spec id="webauthn" sec="14.6.2" anchor="sctn-username-enumeration" />）。
+
+## conditional mediation（自動入力でのパスキー）
+
+`mediation: "conditional"` を付けて `get()` を呼ぶと、ブラウザはすぐにはダイアログを出さず、**ユーザー名欄の自動入力候補**としてパスキーを表示します。仕様は、conditional を指定した場合、「クレデンシャルが見つからない限り目立つモーダル UI を出すべきではない」と説明しています（<Spec id="webauthn" sec="5.1.4" anchor="sctn-getAssertion" />）。
+
+パスワードの自動入力と同じ場所にパスキーが出るので、「パスキーでログイン」ボタンを探させずに済み、パスワードからの移行期にも使いやすい方式です。
+
+使うための条件と、仕様上のふるまいは次のとおりです。
+
+1. **対応を確かめる**: RP は、`PublicKeyCredential.isConditionalMediationAvailable()` か `getClientCapabilities()` で `conditionalGet` に対応しているかを先に確かめるべき（SHOULD）です。対応していないブラウザでユーザーに見えるエラーが出るのを防ぐためです（<Spec id="webauthn" sec="5.1.4" anchor="sctn-getAssertion" />）
+2. **入力欄に `webauthn` トークンを付ける**: `autocomplete` 属性の最後に `webauthn` を付けます。例: `autocomplete="username webauthn"`（<Spec id="webauthn" sec="5.1.4.1" anchor="sctn-discover-from-external-source" />）
+3. **discoverable credential だけが使われる**: conditional の場合、クライアントは `allowCredentials` を内部のフィルタに移し、`allowCredentials` 自体は空にします。そのため non-discoverable credential は使われません（同節）
+4. **タイムアウトしない**: conditional の場合、クライアントの待ち時間は無限大に設定されます。ユーザーはページを開いている間いつでも入力欄を操作できます（同節）
+
+```html
+<input name="username" autocomplete="username webauthn">
+```
+
+<Aside type="caution" title="ブラウザは待ち続けるが、サーバーの challenge は期限切れになる">
+conditional なリクエストはタイムアウトしませんが、サーバーに保存した challenge には有効期限があります（§13.4.3 は、推奨タイムアウトの上限程度の有効期間にすべき（SHOULD）としています）。ページを長く開いたままにすると、パスキーを選んだ時点で challenge が切れていることがあります。検証に失敗したら、新しい challenge で conditional なリクエストをやり直すようにしてください。また、「パスキーでログイン」ボタンなどで通常の `get()` を呼ぶ前には、待機中の conditional なリクエストを `AbortController` で中止します。
+</Aside>
+
+登録側にも、パスワードでのログイン直後などにパスキーを自動作成する **conditional create** があります。こちらは `getClientCapabilities()` の `conditionalCreate` で対応を確かめます（<Spec id="webauthn" sec="5.1.3" anchor="sctn-createCredential" />）。この場合 UP フラグが立たないことがあるため、登録の検証手順 15 に例外があります。
+
+## 署名カウンタ
+
+**署名カウンタ**（signature counter）は、認証器が署名のたびに増やす数値で、authenticator data の `signCount` に入ります（<Spec id="webauthn" sec="6.1.1" anchor="sctn-sign-counter" />）。目的は、**クローンされた認証器**（秘密鍵が複製された認証器）を RP が検出しやすくすることです。
+
+- 認証器はカウンタを実装すべき（SHOULD）だが、実装しない認証器は `signCount` を常に 0 にする
+- RP は前回の値を保存しておき、新しい値と比べる
+- **どちらかが 0 以外で**、新しい値が保存済みの値**以下**なら、クローンされた認証器があるかもしれない。ただし、認証器の故障や、RP が応答を生成順と違う順で処理した（競合状態）可能性もある
+- 不一致を検出しても、今回の操作がクローンによるものか本物によるものかは分からない。どう扱うかは、RP がリスク許容度などに応じて決める
+
+| 保存済み | 新しい値 | 判断 |
+|---|---|---|
+| 0 | 0 | 比較しない（カウンタ非対応の認証器）。正常 |
+| 5 | 6 | 正常。6 を保存する |
+| 5 | 5 | 増えていない。クローンの兆候 |
+| 5 | 3 | 減った。クローンの兆候 |
+| 0 | 7 | 正常（前回 0 から増えた） |
+
+同期パスキーでは、複数の端末で 1 つのカウンタを揃えるのが難しいため、カウンタを常に 0 にしている実装が多く見られます。この場合、表の 1 行目のとおり比較自体が行われないので、**カウンタはクローン検出の役に立ちません**。また、同期パスキーは仕様上も「複数の端末で使える」ことが前提のクレデンシャルです。カウンタに頼りすぎず、BE/BS フラグやほかのリスク信号と組み合わせて判断してください。
+
+<GoCode file="learn/webauthn/ceremony_test.go" region="counter-test" />
+
+<Aside type="note" title="カウンタが増えなかったときにどうするか">
+仕様は、ログインを失敗させるかどうか、レコードのカウンタを更新するかどうかを RP に任せています（手順 22）。このサイトの学習用実装は、既定では `CounterRegressed` で知らせるだけにし、オプションで拒否できるようにしています。[Go のガイド](../../../guides/client/passkey-go/)の例では、ログインを拒否して別のパスキーかアカウント復旧を使ってもらう方針をとっています。
+</Aside>
+
+## BE/BS フラグの扱い
+
+認証のたびに、BE（Backup Eligibility）と BS（Backup State）を確かめて保存し直します。
+
+| タイミング | すること | 根拠 |
+|---|---|---|
+| 毎回 | BE=0 かつ BS=1 なら拒否 | 手順 18 |
+| 毎回 | BE がレコードの値から変わっていたら拒否 | 手順 19.1〜19.2（BE は作成時に決まり、変わってはならない） |
+| 毎回 | レコードの `backupState` を現在の BS で更新 | 手順 24.2 |
+| BS が 0 → 1 | パスワードの削除を促してもよい（MAY） | <Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" /> |
+| BS が 1 → 0 | ほかの認証要素の確認へ案内すべきで（SHOULD）、ほかにクレデンシャルがなければ追加を案内すべき（SHOULD） | 同上 |
+| BE = 0 のクレデンシャルしかない | ほかの認証器の登録やアカウント復旧の手段を用意すべき（SHOULD） | 同上 |
+
+なお手順 19 は、仕様上は「バックアップ状態をポリシーに使う場合」の手順です。学習用実装では、BE を保存している以上は常に確かめるようにしています。
+
+## uvInitialized
+
+クレデンシャルレコードの `uvInitialized` は、「このクレデンシャルでユーザー検証が行われたことがあるか」を表します。登録時の UV フラグで初期化され（§7.1 手順 27）、認証で UV が立ったときに偽から真へ更新されます（§7.2 手順 24.3）。
+
+この更新は、UV と同等の**追加の認証要素で認可されるべき**（SHOULD）とされています。UV なしで登録されたクレデンシャルを、あとから「ユーザー検証つきのクレデンシャル」に格上げする操作なので、攻撃者に勝手に格上げされないようにするためです。認可されなければ更新は飛ばします。
+
+## 攻撃と対策
+
+| 攻撃 | 何が起きるか | 防ぐ手順 |
+|---|---|---|
+| フィッシング | 偽サイトで得た応答を本物に中継する | 手順 12（origin）、15（rpIdHash） |
+| リプレイ | 以前のログイン応答を再送する | 手順 11（challenge）と、challenge を 1 回で捨てること |
+| 他人のアカウントへのなりすまし | 自分のパスキーの応答に、他人の `userHandle` を付けて送る | 手順 6（アカウントがそのクレデンシャルを持つか） |
+| フラグの改ざん | UV を後から立てる | 手順 21（authenticatorData は署名対象） |
+| クローンされた認証器 | 複製された秘密鍵でログインする | 手順 22（兆候の検出のみ） |
+| ユーザー名の列挙 | 存在するユーザー名を調べる | discoverable credential を使う、架空の値で続行する（§14.6.2） |
+
+## よくある間違い
+
+| 間違い | 正しくは |
+|---|---|
+| credential ID でレコードを探し、署名が正しければ `userHandle` のアカウントでログインさせる | `userHandle` のアカウントがそのクレデンシャルを持っているか確かめる（手順 6） |
+| 署名カウンタが 0 のままだとエラーにする | 両方 0 なら比較しない（§6.1.1） |
+| カウンタが増えなかったら即座にアカウントをロックする | 兆候であって証明ではない。RP のリスク判断で扱いを決める |
+| 認証後に `signCount`・`backupState` を保存し忘れる | 手順 24 で更新し、保存する |
+| `userVerification: "preferred"` で始めて、UV がなければ拒否する | UV が必須なら `required` を指定する（手順 17） |
+| conditional なリクエストを中止せずに、ボタンで別の `get()` を呼ぶ | `AbortController` で中止してから呼ぶ |
+
+## まとめ
+
+- §7.2 の要は、ユーザーとクレデンシャルの対応（手順 6）、clientDataJSON（type・challenge・origin）、rpIdHash、UP/UV、BE、署名、カウンタ
+- ユーザー名なしのログインでは `userHandle` でアカウントを探し、そのアカウントがクレデンシャルを持つことを確かめる
+- conditional mediation は対応を確かめ、`autocomplete="username webauthn"` の入力欄で使う。ブラウザは待ち続けるので、challenge の期限切れに備える
+- 署名カウンタは「両方 0 なら比較しない」「増えなければ兆候」。同期パスキーでは役に立たないことが多い
+- 認証のたびに signCount・backupState（と、認可された場合は uvInitialized）を更新する
+
+## 次に読む
+
+- [Go の Web アプリにパスキーを組み込む](../../../guides/client/passkey-go/): go-webauthn を使ったログイン処理と conditional UI の実装
+- [登録（クレデンシャルの作成）](../registration/): クレデンシャルレコードに何を保存するか
+- [WebAuthn・パスキー・FIDO2 の関係](../overview/): パスキー、BE/BS、UP/UV の基本

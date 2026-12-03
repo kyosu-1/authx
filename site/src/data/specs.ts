@@ -76,6 +76,19 @@ export const specs = {
 	rfc8693: rfc(8693, 'OAuth 2.0 Token Exchange', 'oauth'),
 	rfc8705: rfc(8705, 'OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens', 'oauth'),
 	rfc9701: rfc(9701, 'JWT Response for OAuth Token Introspection', 'oauth'),
+	rfc7521: rfc(7521, 'Assertion Framework for OAuth 2.0 Client Authentication and Authorization Grants', 'oauth'),
+	rfc7591: rfc(7591, 'OAuth 2.0 Dynamic Client Registration Protocol', 'oauth'),
+	// OAuth 2.1 の特定の版（節アンカー付きで参照するため）。datatracker の HTML 版は
+	// RFC と同じ `#section-<sec>` 形式のアンカーを持つ。
+	'oauth-2.1-17': {
+		label: 'OAuth 2.1 draft-17',
+		title: 'The OAuth 2.1 Authorization Framework (draft-ietf-oauth-v2-1-17, 2026-10-31, 策定中)',
+		url: 'https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-17',
+		org: 'IETF',
+		status: 'draft',
+		anchorStyle: 'rfc',
+		group: 'oauth',
+	},
 
 	// ---- JOSE / JWT ----
 	rfc7515: rfc(7515, 'JSON Web Signature (JWS)', 'jose'),
@@ -88,6 +101,24 @@ export const specs = {
 	rfc8725: rfc(8725, 'JSON Web Token Best Current Practices', 'jose', 'bcp'),
 	rfc9864: rfc(9864, 'Fully-Specified Algorithms for JOSE and COSE', 'jose'),
 	rfc9901: rfc(9901, 'Selective Disclosure for JSON Web Tokens (SD-JWT)', 'jose'),
+	'rfc8725bis': {
+		label: 'RFC 8725bis (draft)',
+		title: 'JSON Web Token Best Current Practices (draft-ietf-oauth-rfc8725bis-10、RFC Editor キュー中)',
+		url: 'https://datatracker.ietf.org/doc/draft-ietf-oauth-rfc8725bis/',
+		org: 'IETF',
+		status: 'draft',
+		anchorStyle: 'none',
+		group: 'jose',
+	},
+	'jose-deprecate-none-rsa15': {
+		label: 'JOSE: Deprecate none and RSA1_5 (draft)',
+		title: "JOSE: Deprecate 'none' and 'RSA1_5' (draft-ietf-jose-deprecate-none-rsa15-08、RFC Editor キュー中)",
+		url: 'https://datatracker.ietf.org/doc/draft-ietf-jose-deprecate-none-rsa15/',
+		org: 'IETF',
+		status: 'draft',
+		anchorStyle: 'none',
+		group: 'jose',
+	},
 
 	// ---- OpenID Connect ----
 	'oidc-core': {
@@ -149,6 +180,12 @@ export const specs = {
 	rfc8949: rfc(8949, 'Concise Binary Object Representation (CBOR)', 'webauthn'),
 	rfc9052: rfc(9052, 'CBOR Object Signing and Encryption (COSE): Structures and Process', 'webauthn'),
 	rfc9053: rfc(9053, 'CBOR Object Signing and Encryption (COSE): Initial Algorithms', 'webauthn', 'informational'),
+	rfc8230: rfc(8230, 'Using RSA Algorithms with CBOR Object Signing and Encryption (COSE) Messages', 'webauthn'),
+	rfc8812: rfc(
+		8812,
+		'CBOR Object Signing and Encryption (COSE) and JSON Object Signing and Encryption (JOSE) Registrations for Web Authentication (WebAuthn) Algorithms',
+		'webauthn',
+	),
 
 	// ---- その他 ----
 	'nist-800-63b': {

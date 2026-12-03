@@ -1,0 +1,81 @@
+---
+title: 参考実装の構成
+description: リポジトリにある Go の学習用実装と実務用の例の一覧、動かし方、記事との対応
+sidebar:
+  order: 1
+---
+
+import { Aside, FileTree } from '@astrojs/starlight/components';
+
+記事に載っている Go のコードは、すべて [GitHub リポジトリ](https://github.com/kyosu-1/authx)にある実物から埋め込んでいます。リポジトリには 2 種類のコードがあります。
+
+| 種類 | 置き場所 | 目的 |
+|---|---|---|
+| **学習用実装** | `learn/` | 仕様の手順をそのままコードにしたもの。標準ライブラリだけで書き、仕様の節番号をコメントに残しています。仕様の例があればテストベクタに使っています |
+| **実務用の例** | `practice/` | 保守されているライブラリの正しい使い方。ライブラリがやってくれないこと（アプリ側の責任）を中心に示します |
+
+<Aside type="caution" title="学習用実装は本番で使わないでください">
+`learn/` のコードは仕様の理解のためのものです。本番では `practice/` のように、保守されたライブラリを使ってください。
+</Aside>
+
+## 構成
+
+<FileTree>
+- learn/
+  - oauth/ OAuth 2.0 クライアント（認可コード + PKCE、リフレッシュ、失効、private_key_jwt）と、認可サーバー側の PKCE 検証
+  - jose/ JWS・JWK・JWT の検証、RFC 9068 の JWT アクセストークン検証、JWK Set のキャッシュ
+  - oidc/ ID トークンの検証、nonce、Discovery
+    - fakeop/ テスト用の最小限の OpenID Provider
+  - webauthn/ CBOR・COSE の解析、登録と認証の検証（WebAuthn Level 3 §7.1・§7.2）
+    - webauthntest/ テスト用のソフトウェア認証器
+- practice/
+  - oauth/
+    - webapp/ golang.org/x/oauth2 で認可コードフロー + PKCE
+    - clientcredentials/ クライアントクレデンシャルでの API 呼び出し
+  - oidc/
+    - login/ go-oidc で OpenID Connect ログイン
+  - api/
+    - jwtmiddleware/ jwx で JWT アクセストークンを検証する API ミドルウェア
+  - webauthn/
+    - passkey/ go-webauthn でパスキー登録・ログイン（素の JavaScript つき）
+</FileTree>
+
+## 仕様のテストベクタ
+
+学習用実装は、仕様に載っている例を使って正しさを確かめています。
+
+| パッケージ | 使っているテストベクタ |
+|---|---|
+| `learn/oauth` | RFC 7636 付録 B（PKCE の `code_verifier` と `code_challenge`） |
+| `learn/jose` | RFC 7515 付録 A.2（RS256）・A.3（ES256）、RFC 8037 付録 A.4（EdDSA） |
+| `learn/webauthn` | WebAuthn Level 3 §16 の公式テストベクタ（none・packed、ES256 / ES384 / ES512 / RS256 / Ed25519 など） |
+
+テストでは、正常系に加えて**攻撃シナリオ**も確かめています。認可コードの注入、`alg: none`、アルゴリズムの混同、ID トークンをアクセストークンとして使う攻撃、別オリジンからの WebAuthn レスポンス、署名カウンタの巻き戻りなどです。
+
+## 動かし方
+
+Go 1.26 以降が必要です。
+
+```sh
+git clone https://github.com/kyosu-1/authx.git
+cd authx
+go test ./...
+```
+
+外部のネットワークには接続しません。認可サーバーや OpenID Provider は `httptest` で立てた偽物を使っています。
+
+## 記事との対応
+
+| 記事 | コード |
+|---|---|
+| [認可コードフロー + PKCE](../../protocols/oauth/authorization-code-pkce/) | `learn/oauth` |
+| [Go の Web アプリに認可コードフロー + PKCE を組み込む](../../guides/client/oauth-webapp-go/) | `practice/oauth/webapp` |
+| [クライアントクレデンシャルで API を呼ぶ](../../guides/client/client-credentials-go/) | `practice/oauth/clientcredentials` |
+| [JWT を安全に検証する](../../protocols/jose/jwt-validation/) | `learn/jose` |
+| [API でアクセストークンを検証する](../../guides/client/api-token-validation/) | `practice/api/jwtmiddleware` |
+| [ID トークンの検証](../../protocols/oidc/id-token/) | `learn/oidc` |
+| [Go で OpenID Connect ログインを実装する](../../guides/client/oidc-login-go/) | `practice/oidc/login` |
+| [登録セレモニー](../../protocols/webauthn/registration/)・[認証セレモニー](../../protocols/webauthn/authentication/) | `learn/webauthn` |
+| [Go でパスキーを導入する](../../guides/client/passkey-go/) | `practice/webauthn/passkey` |
+
+記事のタイトルは変わることがあります。最新の一覧はサイドバーを見てください。

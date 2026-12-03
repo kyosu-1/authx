@@ -1,0 +1,328 @@
+---
+title: クライアントの種類と認証方式
+description: confidential client と public client の違い、クライアント認証の方式（client_secret_basic / post、private_key_jwt と RFC 10070 による aud の変更、mTLS）、ネイティブアプリ（RFC 8252）とブラウザアプリ（RFC 10017 の BFF・トークン仲介バックエンド・ブラウザ内クライアント）の設計を仕様の根拠つきで解説する。
+sidebar:
+  order: 4
+specs: [rfc6749, rfc9700, rfc7591, rfc8414, rfc7521, rfc7523, rfc10070, rfc8705, rfc8252, rfc10017, oidc-core, oauth-2.1-17]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+OAuth の設計で最初に決めるべきことは「このクライアントは秘密を守れるか」です。サーバーの中で動くアプリは秘密を守れますが、ユーザーの端末に配布されるスマホアプリや、ブラウザにソースコードが届く SPA は守れません。この違いが、使える認証方式・必要な対策・アーキテクチャの選び方をすべて左右します。
+
+この記事では、<Spec id="rfc6749" sec="2.1" /> のクライアントの種類から始めて、クライアント認証の方式、ネイティブアプリの指針（<Spec id="rfc8252" />）、ブラウザアプリの指針（<Spec id="rfc10017" />）を順に解説します。
+
+<Aside type="tip" title="この記事で分かること">
+- confidential client と public client の違いと、それで何が変わるのか
+- クライアント認証の方式（`client_secret_basic` / `client_secret_post` / `private_key_jwt` / mTLS）と選び方
+- `private_key_jwt` の `aud` を issuer 識別子にしなければならない理由（RFC 10070）
+- ネイティブアプリでの認可リクエストの出し方と、リダイレクト URI の 3 つの選択肢
+- ブラウザアプリの 3 つのアーキテクチャ（BFF・トークン仲介バックエンド・ブラウザ内クライアント）と、RFC 10017 がどれを勧めているか
+</Aside>
+
+## confidential client と public client
+
+<Spec id="rfc6749" sec="2.1" /> は、クライアントを「認可サーバーに対して安全に自分を証明できるか（クライアントの資格情報を秘密に保てるか）」で 2 種類に分けています。
+
+| 種類 | 定義 | 例 |
+| --- | --- | --- |
+| **confidential client** | 資格情報を秘密に保てる。または別の方法で安全にクライアント認証できる | サーバーで動く Web アプリ、バックエンドのサービス |
+| **public client** | 資格情報を秘密に保てず、別の方法でも安全にクライアント認証できない | ネイティブアプリ（スマホ・デスクトップ）、ブラウザで動く SPA |
+
+ポイントは「シークレットを**発行されたか**」ではなく「**守れるか**」で決まることです。スマホアプリのバイナリに埋め込んだシークレットは、アプリを解析すれば誰でも取り出せます。そのため <Spec id="rfc6749" sec="2.1" /> はネイティブアプリを「アプリに含まれるクライアント認証の資格情報は取り出せると想定する」public client として扱っています。
+
+いくつか押さえておくべき規定があります。
+
+- 認可サーバーはクライアントの種類を推測してはなりません（SHOULD NOT、<Spec id="rfc6749" sec="2.1" />）。登録時に決めます。
+- サーバー側とブラウザ側のように、性質の違うコンポーネントからなるクライアントは、認可サーバーに特別な仕組みがなければ、コンポーネントごとに別のクライアントとして登録すべきです（SHOULD、<Spec id="rfc6749" sec="2.1" />）。
+- 認可サーバーは public client と何らかのクライアント認証を取り決めてもよい（MAY）ものの、**それをクライアントの識別の根拠にしてはなりません**（MUST NOT、<Spec id="rfc6749" sec="2.3" />）。
+
+<Aside type="note" title="OAuth 2.1 での定義の変更">
+策定中の <Spec id="oauth-2.1-17" sec="2.1" /> では、定義が「資格情報を**持っている**クライアントが confidential、持っていないクライアントが public」に変わっています。そのうえで、資格情報を持つクライアントは漏洩と悪用を防ぐ対策をとらなければならない（MUST）としています。考え方は同じで、「守れない資格情報は資格情報として扱わない」ということです。OAuth 2.1 はまだ Internet-Draft です。
+</Aside>
+
+### 種類によって何が変わるか
+
+| | confidential client | public client |
+| --- | --- | --- |
+| トークンエンドポイントでのクライアント認証 | する | しない（`client_id` を送るだけ） |
+| PKCE | 推奨（RECOMMENDED） | 必須（MUST） |
+| リフレッシュトークンの保護 | クライアント認証で守られる | 認可サーバーがローテーションか送信者制約で再利用を検知しなければならない |
+| クライアントクレデンシャルグラント | 使える | 使えない（認証できないため） |
+
+PKCE の要否は <Spec id="rfc9700" sec="2.1.1" />、リフレッシュトークンの扱いは <Spec id="rfc9700" sec="4.14.2" /> の規定です。リフレッシュトークンについては「[アクセストークンとリフレッシュトークン](../tokens/)」で詳しく解説しています。クライアントクレデンシャルグラントは confidential client だけが使えます（<Spec id="rfc6749" sec="4.4" />）。
+
+## クライアント認証の方式
+
+confidential client は、トークンエンドポイントへのリクエストで自分を証明します。<Spec id="rfc6749" sec="2.3" /> は、認可サーバーは自分のセキュリティ要件を満たす任意の方式を受け入れてよい（MAY）としており、実際にはいくつかの方式が使われています。方式の名前は、動的クライアント登録（<Spec id="rfc7591" sec="2" />）や認可サーバーのメタデータ（<Spec id="rfc8414" sec="2" /> の `token_endpoint_auth_methods_supported`）で使われる識別子です。
+
+| 方式（識別子） | クライアントが送るもの | 定義 | 認可サーバーが持つ秘密 |
+| --- | --- | --- | --- |
+| `none` | `client_id` だけ（public client） | <Spec id="rfc7591" sec="2" /> | なし |
+| `client_secret_basic` | `Authorization: Basic` ヘッダーに ID とシークレット | <Spec id="rfc6749" sec="2.3.1" /> | 共有シークレット |
+| `client_secret_post` | フォームの `client_id` と `client_secret` | <Spec id="rfc6749" sec="2.3.1" /> | 共有シークレット |
+| `client_secret_jwt` | 共有シークレットで HMAC 署名した JWT | <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> | 共有シークレット |
+| `private_key_jwt` | 秘密鍵で署名した JWT | <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" />、<Spec id="rfc7523" sec="2.2" />、<Spec id="rfc10070" /> | なし（公開鍵だけ） |
+| `tls_client_auth` | TLS のクライアント証明書（CA が発行） | <Spec id="rfc8705" sec="2.1" /> | なし |
+| `self_signed_tls_client_auth` | TLS のクライアント証明書（自己署名） | <Spec id="rfc8705" sec="2.2" /> | なし |
+
+<Spec id="rfc9700" sec="2.5" /> は、クライアントの資格情報を発行して秘密に保つ運用が成り立つなら、認可サーバーはクライアント認証を強制すべき（SHOULD）としたうえで、**非対称暗号を使う方式（mTLS や `private_key_jwt`）を推奨**しています（RECOMMENDED）。理由は、認可サーバーが共有シークレットを保存しなくてよくなり、鍵の漏洩に強くなるからです。
+
+また、1 つのリクエストで 2 つ以上の認証方式を使ってはなりません（MUST NOT、<Spec id="rfc6749" sec="2.3" />）。たとえば Basic ヘッダーとフォームの `client_secret` を両方送るのは誤りです。
+
+### client_secret_basic と client_secret_post
+
+もっとも広く使われているのは、共有シークレットを送る 2 つの方式です。RFC 6749 と OAuth 2.1 では、どちらを基本にするかが逆になっています。
+
+| | RFC 6749 §2.3.1 | OAuth 2.1 draft-17 §2.4.1 |
+| --- | --- | --- |
+| Basic 認証（`client_secret_basic`） | 認可サーバーは対応しなければならない（MUST） | 対応してもよい（MAY） |
+| フォームに入れる（`client_secret_post`） | 推奨しない（NOT RECOMMENDED）。Basic を使えないクライアントに限るべき（SHOULD） | 認可サーバーは対応しなければならない（MUST） |
+
+OAuth 2.1 が方針を変えた理由は、Basic 認証の**エンコードの手順**です。<Spec id="rfc6749" sec="2.3.1" /> では、クライアント ID とシークレットを先に `application/x-www-form-urlencoded` でエンコードしてから Basic の形式にします。この手順を飛ばしたり一部の文字だけエンコードしたりする実装が多く、相互運用性の問題が繰り返し起きてきました（<Spec id="oauth-2.1-17" sec="2.4.1" />）。シークレットに `:` や `+` などの記号が含まれると、ここで認証に失敗します。
+
+<Aside type="caution" title="実際の選び方">
+どちらを使うかは、仕様の好みではなく**認可サーバーに登録した方式**で決まります。メタデータの `token_endpoint_auth_methods_supported` を確認し、クライアント登録で指定した方式に合わせて明示的に設定してください。動的クライアント登録で方式を省略したときの既定値は `client_secret_basic` です（<Spec id="rfc7591" sec="2" />）。シークレットはどちらの方式でも URL に含めてはなりません（<Spec id="rfc6749" sec="2.3.1" />）。
+</Aside>
+
+### private_key_jwt: 秘密鍵で署名した JWT で認証する
+
+`private_key_jwt` では、クライアントが秘密鍵を持ち、認可サーバーには公開鍵だけを登録します。トークンリクエストのたびに、短命の JWT を作って署名し、フォームに入れて送ります（<Spec id="rfc7521" sec="4.2" />、<Spec id="rfc7523" sec="2.2" />）。
+
+```http
+POST /token.oauth2 HTTP/1.1
+Host: authz.example.net
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&
+code=n0esc3NRze7LTCu7iYzS6a5acc3f0ogp4&
+client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&
+client_assertion=eyJ0eXAiOiJjbGllbnQtYXV0aGVudGljYXRpb24rand0Ii...
+```
+
+（<Spec id="rfc10070" sec="4.1" /> の例を元にしています。表示のため改行を入れています。）
+
+JWT の中身は次のとおりです。
+
+| 場所 | 値 | 根拠 |
+| --- | --- | --- |
+| ヘッダー `typ` | `client-authentication+jwt` を付けるべき（SHOULD） | <Spec id="rfc10070" sec="4" /> |
+| `iss` | `client_id` | <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> |
+| `sub` | `client_id`（MUST） | <Spec id="rfc7523" sec="3" /> |
+| `aud` | **認可サーバーの issuer 識別子だけ**（MUST） | <Spec id="rfc10070" sec="4" /> |
+| `exp` | 有効期限（MUST） | <Spec id="rfc7523" sec="3" /> |
+| `jti` | 一意な ID。RFC 7523 では任意（MAY）、OIDC Core の `private_key_jwt` では必須 | <Spec id="rfc7523" sec="3" />、<Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> |
+
+`client_id` パラメータは省略できます。入れる場合は JWT が示すクライアントと同じでなければなりません（MUST、<Spec id="rfc7521" sec="4.2" />）。
+
+<GoCode file="learn/oauth/clientauth.go" region="client-assertion" />
+
+#### RFC 10070 で `aud` のルールが変わった
+
+`aud` の扱いは 2026 年 11 月に <Spec id="rfc10070" /> で更新されました。古い記事やライブラリの多くは古いルールのままなので注意が必要です。
+
+- 以前の <Spec id="rfc7523" sec="3" /> では、`aud` は認可サーバーを示す値であればよく、**トークンエンドポイントの URL を使ってもよい**（MAY）とされていました。<Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> にいたっては、`aud` はトークンエンドポイントの URL にすべき（SHOULD）と書かれています。
+- <Spec id="rfc10070" sec="4" /> はこれを置き換え、クライアント認証の JWT では `aud` は認可サーバーの **issuer 識別子を唯一の値として**使わなければならない（MUST）、**トークンエンドポイントの URL を使ってはならない**（MUST NOT）としました。認可サーバーは、自分の issuer 識別子を唯一の値として含まない JWT を拒否しなければなりません（MUST）。
+
+変更のきっかけは、OpenID Federation の安全性分析の中で見つかった、`aud` の値のあいまいさを突く脆弱性です（<Spec id="rfc10070" sec="1" />）。認可サーバーのメタデータのうち、クライアントが取得時に検証するのは `issuer` の値だけです（<Spec id="rfc8414" sec="3.3" />）。それ以外のエンドポイントの値は直接検証できず、それを `aud` に使った JWT を**別のエンドポイントに送る**と攻撃の糸口になります。たとえば攻撃者の認可サーバーが、自分のメタデータのトークンエンドポイントに**正規の認可サーバーのトークンエンドポイントの URL** を書いておけば、クライアントはその URL を `aud` にした JWT を、攻撃者が管理する別のエンドポイントに送ってしまうことがあります。攻撃者はその JWT を正規の認可サーバーで使い、クライアントになりすませます。`aud` を検証済みの issuer 識別子だけに固定すれば、この攻撃は成り立ちません。
+
+<GoCode file="learn/oauth/clientauth_test.go" region="audience-test" />
+
+認可サーバー側の検証も同じルールで実装します。`typ` は付いていれば確認しますが、付いていないことを理由に拒否するのは**推奨されません**（NOT RECOMMENDED、<Spec id="rfc10070" sec="4" />）。`typ` はあくまで新しいルールに従っているという目印で、攻撃を防ぐのは `aud` の厳格化のほうだからです。
+
+<GoCode file="learn/oauth/clientauth.go" region="verify-assertion" />
+
+<Aside type="caution" title="移行の順序">
+<Spec id="rfc10070" sec="6" /> によると、新しいルールに従うクライアントは古い認可サーバーとも新しい認可サーバーとも相互運用できますが、古いクライアントは新しいルールを厳格に適用する認可サーバーと相互運用できないことがあります。移行するときは**クライアントを先に**（または認可サーバーと同時に）更新します。
+</Aside>
+
+### mTLS によるクライアント認証
+
+<Spec id="rfc8705" /> は、TLS のクライアント証明書でクライアントを認証する方式を定義しています。CA が発行した証明書のサブジェクトで照合する方式（`tls_client_auth`、<Spec id="rfc8705" sec="2.1" />）と、登録済みの自己署名証明書と一致するかで照合する方式（`self_signed_tls_client_auth`、<Spec id="rfc8705" sec="2.2" />）の 2 つがあります。どちらの場合も、クライアントは `client_id` パラメータを送らなければなりません（MUST、<Spec id="rfc8705" sec="2" />）。`client_id` があれば、認可サーバーは証明書の内容に頼らずにクライアントを特定し、そのクライアントの登録情報と提示された証明書を照合できるからです。
+
+mTLS は認証だけでなく、発行したアクセストークンを証明書に結び付ける（証明書バウンドトークン）ためにも使えます（<Spec id="rfc8705" sec="3" />）。こちらは「[送信者制約トークン](../tokens/#送信者制約トークン-盗まれても使えないトークン)」で解説しています。
+
+## ネイティブアプリ（RFC 8252）
+
+スマホやデスクトップのアプリは public client です。<Spec id="rfc8252" /> は、ネイティブアプリで OAuth を使うときのベストプラクティスを定めています。
+
+### 認可リクエストは外部のブラウザで開く
+
+ネイティブアプリは、認可リクエストを**外部のユーザーエージェント**（通常はブラウザ）で行わなければなりません（MUST、<Spec id="rfc8252" sec="5" />）。アプリの中に WebView を埋め込んでログイン画面を表示する方法（埋め込みユーザーエージェント）は使ってはなりません（MUST NOT、<Spec id="rfc8252" sec="8.12" />）。
+
+埋め込みが禁止される理由は、**ホスト側のアプリが WebView の中身を自由に操作できる**からです。アプリはログインフォームへの入力をすべて記録してユーザー名とパスワードを盗めますし、フォームを勝手に送信して同意画面を飛ばすことも、セッション Cookie をコピーすることもできます（<Spec id="rfc8252" sec="8.12" />）。OAuth はクライアントにパスワードを渡さないための仕組みなのに、埋め込み WebView ではその前提が崩れます。
+
+一方で、OS が提供する **アプリ内ブラウザタブ**（iOS の `ASWebAuthenticationSession`、Android の Custom Tabs など）は外部のブラウザとして扱われ、使い勝手の理由から、対応しているプラットフォームでは使うことが推奨されています（RECOMMENDED、<Spec id="rfc8252" sec="6" />）。アプリからはタブの中身を読めず、ブラウザのログイン状態も共有されます。
+
+また、public client であるネイティブアプリは PKCE を実装しなければならず（MUST）、認可サーバーはそれに対応しなければなりません（MUST、<Spec id="rfc8252" sec="6" />）。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as ユーザー
+    participant App as ネイティブアプリ
+    participant B as ブラウザ<br/>(アプリ内ブラウザタブ)
+    participant AS as 認可サーバー
+
+    App->>App: code_verifier と state を作る
+    App->>B: 認可リクエストの URL を開く<br/>(code_challenge, redirect_uri)
+    B->>AS: 認可リクエスト
+    AS->>U: ログイン・同意画面（ブラウザ内）
+    U->>AS: ログインして許可
+    AS-->>B: redirect_uri へリダイレクト（code, state）
+    B-->>App: OS がリダイレクトをアプリに渡す
+    App->>AS: トークンリクエスト<br/>(code, code_verifier, client_id)
+    AS-->>App: アクセストークン
+```
+
+### リダイレクト URI の 3 つの選択肢
+
+ブラウザからアプリに認可レスポンスを戻す方法として、<Spec id="rfc8252" sec="7" /> は 3 つの方式を挙げ、認可サーバーはこの 3 つすべてを提供しなければならない（MUST）としています。
+
+| 方式 | 例 | 規定 |
+| --- | --- | --- |
+| プライベート URI スキーム | `com.example.app:/oauth2redirect/example-provider` | 自分が管理するドメイン名を逆順にしたスキームを使わなければならない（MUST、<Spec id="rfc8252" sec="7.1" />）。`myapp:` のようなスキームはこの要件を満たさない |
+| claimed `https` スキーム | `https://app.example.com/oauth2redirect/example-provider` | OS が遷移先のアプリを保証するので、使えるなら他の方式より優先すべき（SHOULD、<Spec id="rfc8252" sec="7.2" />） |
+| ループバック | `http://127.0.0.1:51004/oauth2redirect/example-provider` | 主にデスクトップアプリ向け。認可サーバーはリクエスト時に任意のポートを指定できるようにしなければならない（MUST、<Spec id="rfc8252" sec="7.3" />） |
+
+ループバックについては細かい注意がいくつかあります。
+
+- `localhost` ではなく `127.0.0.1` や `[::1]` の IP リテラルを使います。`localhost` は推奨されません（NOT RECOMMENDED、<Spec id="rfc8252" sec="8.3" />）。名前解決の設定次第で、ループバック以外のインターフェースで待ち受けてしまうおそれがあるためです。
+- 特定の IP バージョンを前提にせず、IPv4 と IPv6 の両方でバインドを試みることが推奨されています（RECOMMENDED、<Spec id="rfc8252" sec="7.3" />）。
+- ポートは認可リクエストを始めるときに開き、レスポンスを受け取ったら閉じます（<Spec id="rfc8252" sec="8.3" />）。
+
+### 登録と認可サーバー側の扱い
+
+- ネイティブアプリは、動的クライアント登録でインスタンスごとのシークレットを発行するような場合を除き、public client として登録しなければなりません（MUST、<Spec id="rfc8252" sec="8.4" />）。
+- 認可サーバーはリダイレクト URI をパスまで含めて完全に登録させ、**完全一致**しないリクエストを拒否しなければなりません（MUST）。例外はループバックで、ポート番号だけは一致しなくてよいとされています（<Spec id="rfc8252" sec="8.4" />）。
+- プライベート URI スキームのうち、`.` を含まないものは拒否すべきです（SHOULD、<Spec id="rfc8252" sec="8.4" />）。
+- アプリに埋め込んだ共有シークレットでクライアント認証を求めることは推奨されません（NOT RECOMMENDED）。それでも求める認可サーバーは、そのクライアントを public client として扱い、シークレットをクライアントの身元の証明として受け入れてはなりません（MUST、<Spec id="rfc8252" sec="8.5" />）。
+
+## ブラウザアプリ（RFC 10017）
+
+ブラウザで動く SPA は、2026 年 8 月に BCP 212 として発行された <Spec id="rfc10017" /> がベストプラクティスを定めています。この RFC の出発点は「**アプリのオリジンで悪意のある JavaScript が動いたら何が起きるか**」という脅威です（<Spec id="rfc10017" sec="5" />）。XSS やサプライチェーン攻撃で混入したスクリプトは、正規のアプリのコードと区別がつきません。
+
+<Spec id="rfc10017" sec="5.1" /> は、そのときの攻撃シナリオを 4 つに分けています。
+
+| 攻撃シナリオ | 内容 |
+| --- | --- |
+| 1 回だけのトークン窃取（<Spec id="rfc10017" sec="5.1.1" />） | ストレージにあるトークンを読み出して外部に送る |
+| 継続的なトークン窃取（<Spec id="rfc10017" sec="5.1.2" />） | 定期的に実行され、更新されたトークンを盗み続ける |
+| 新しいトークンの取得と持ち出し（<Spec id="rfc10017" sec="5.1.3" />） | 攻撃者が自分で新しい認可フローを（画面に出さずに）実行し、新しいトークンを手に入れる |
+| ユーザーのブラウザ経由でのリクエスト代行（<Spec id="rfc10017" sec="5.1.4" />） | トークンを盗まず、ユーザーのブラウザから API を呼ばせる |
+
+3 つ目が重要です。ストレージをどれだけ守っても、攻撃者は正規のアプリと同じ手順で**新しいトークンを取りに行けます**。そのため <Spec id="rfc10017" sec="8" /> は、完全に隔離されたトークンストレージでさえこの脅威には対処できないと述べています。
+
+### 3 つのアーキテクチャ
+
+<Spec id="rfc10017" sec="6" /> は 3 つのアーキテクチャを、**セキュリティの高い順に**示しています。
+
+```mermaid
+flowchart LR
+    subgraph P1["BFF（6.1）"]
+        direction LR
+        B1[ブラウザ<br/>SPA] -- Cookie --> F1[BFF<br/>confidential client]
+        F1 -- アクセストークン --> R1[(リソースサーバー)]
+    end
+    subgraph P2["トークン仲介バックエンド（6.2）"]
+        direction LR
+        B2[ブラウザ<br/>SPA] -- Cookie --> F2[バックエンド<br/>confidential client]
+        F2 -. アクセストークンを渡す .-> B2
+        B2 -- アクセストークン --> R2[(リソースサーバー)]
+    end
+    subgraph P3["ブラウザ内クライアント（6.3）"]
+        direction LR
+        B3[ブラウザ<br/>SPA = public client] -- アクセストークン --> R3[(リソースサーバー)]
+    end
+```
+
+| | BFF | トークン仲介バックエンド | ブラウザ内クライアント |
+| --- | --- | --- | --- |
+| OAuth クライアント | バックエンド（confidential） | バックエンド（confidential） | ブラウザの JavaScript（public） |
+| ブラウザにあるトークン | なし（Cookie のセッションだけ） | アクセストークン | アクセストークンとリフレッシュトークン |
+| API への通信 | すべて BFF が代理で送る | ブラウザから直接 | ブラウザから直接 |
+| 防げる攻撃シナリオ | 5.1.1・5.1.2・5.1.3 | リフレッシュトークンの悪用と 5.1.3 | なし |
+| 残る攻撃シナリオ | 5.1.4（リクエスト代行） | アクセストークンの窃取、5.1.4 | すべて |
+| 実装・運用の負担 | 大きい（全 API 通信を中継） | 中程度 | 小さい |
+
+（防げる攻撃シナリオは、各アーキテクチャの脅威分析の節 <Spec id="rfc10017" sec="6.1.4" />、<Spec id="rfc10017" sec="6.2.4" />、<Spec id="rfc10017" sec="6.3.4" /> による。）
+
+### RFC 10017 は何を勧めているか
+
+各アーキテクチャの「まとめ」の節には、次のように書かれています。これらは小文字の英語で書かれた勧告で、BCP 14 の MUST / SHOULD のような規範的なキーワードではありませんが、RFC の明確な立場です。
+
+- **BFF**: 業務アプリ、機密性の高いアプリ、個人データを扱うアプリには「強く推奨される（strongly recommended）」（<Spec id="rfc10017" sec="6.1.4.3" />）。
+- **トークン仲介バックエンド**: 検討するときは、まず BFF を採用できないかを評価することが強く推奨される。ユースケースやシステムの要件が BFF を妨げる場合に**限って**、BFF より優先して検討すべきもの（<Spec id="rfc10017" sec="6.2.4.4" />）。
+- **ブラウザ内クライアント**: 業務アプリ、機密性の高いアプリ、個人データを扱うアプリには「推奨されない（not recommended）」（<Spec id="rfc10017" sec="6.3.4.3" />）。
+
+つまり、ユーザーのデータを扱う一般的なアプリなら BFF が第一候補です。ブラウザ内クライアントは「どんな場合でも禁止」ではありませんが、扱うデータの重要度が低い場合の選択肢と考えるべきです。
+
+<Aside type="note" title="同一ドメインのアプリでは OAuth がいらないこともある">
+<Spec id="rfc10017" sec="7.1" /> は、フロントエンドと自前のバックエンド API が同じドメインにあるだけのアプリで、フロントエンドとバックエンドの間に OAuth を持ち込むのは多くの場合不要だと指摘しています。ログインを OpenID Connect で外部のプロバイダーに任せたうえで、その後はサーバー側の Cookie セッションで状態を管理すれば十分です。
+</Aside>
+
+### BFF の要件
+
+BFF は、認可サーバーに対して confidential client として振る舞い、トークンを Cookie ベースのセッションの中で管理してブラウザに出さず、API へのリクエストにアクセストークンを付けて中継します（<Spec id="rfc10017" sec="6.1" />）。主な要件は次のとおりです。
+
+- 認可サーバーとの間で資格情報を取り決めて confidential client として振る舞わなければならず、アクセストークンの取得には <Spec id="rfc9700" sec="2.1.1" /> のとおり認可コードグラントを使わなければならない（MUST、<Spec id="rfc10017" sec="6.1.3.1" />）。
+- Cookie は `Secure` と `HttpOnly` を付けなければならない（MUST）。`SameSite=Strict`、`Path=/`、`__Host-Http-` などの接頭辞を付けるべきで（SHOULD）、`Domain` 属性は付けるべきではない（SHOULD NOT、<Spec id="rfc10017" sec="6.1.3.2" />）。
+- CSRF 対策を実装しなければならない（MUST、<Spec id="rfc10017" sec="6.1.3.3" />）。BFF への API 呼び出しは Cookie で認証されるため、通常の Web アプリと同じく CSRF の標的になります。
+- 中継先のホストを許可リストで厳格に制限しなければならない（MUST、<Spec id="rfc10017" sec="6.1.3.6" />）。任意の URL に中継できる BFF は、攻撃者のサーバーにアクセストークンを送ってしまいます。
+
+### ブラウザ内クライアントの要件
+
+それでもブラウザ内クライアントを選ぶ場合は、少なくとも次を満たします。
+
+- PKCE を実装しなければならず、認可サーバーはそれに対応し**強制**しなければならない（MUST、<Spec id="rfc10017" sec="6.3.2.1" />）。
+- リダイレクト URI への CSRF を防がなければならない（MUST、<Spec id="rfc10017" sec="6.3.2.2" />）。
+- 認可サーバーは、ブラウザアプリに共有シークレットによるクライアント認証を要求してはならない（MUST NOT、<Spec id="rfc10017" sec="6.3.3.1" />）。ソースコードがブラウザに届く以上、シークレットは秘密になりません。
+- リダイレクト URI は完全一致で登録・照合する（MUST、<Spec id="rfc10017" sec="6.3.3.2.1" />）。
+- リフレッシュトークンを発行するなら、認可サーバーはローテーションか送信者制約のどちらかを行い、有効期限を設け、ローテーションで期限を延ばしてはならない（MUST、<Spec id="rfc10017" sec="6.3.2.3" />）。
+- インプリシットグラントは使ってはならない（MUST NOT、<Spec id="rfc10017" sec="7.2" />）。
+
+### ブラウザでのトークンの保管場所
+
+<Spec id="rfc10017" sec="8" /> はトークンの保管場所ごとの性質を整理していますが、結論は「**どの保管場所も、悪意のあるスクリプトによる持ち出しを完全には防げない**」です。
+
+| 保管場所 | 性質 |
+| --- | --- |
+| JavaScript から書き込む Cookie | 意図せずサーバーに送られてしまうため推奨されない（NOT RECOMMENDED、<Spec id="rfc10017" sec="8.1" />）。BFF の `HttpOnly` Cookie とは別物 |
+| Service Worker | アプリから隔離できるが、メインウィンドウと共有される永続ストレージ（IndexedDB など）に保存してはならない（MUST NOT、<Spec id="rfc10017" sec="8.2" />） |
+| Web Worker | リフレッシュトークンをメインのコードから隔離できるが、アクセストークンは守れない（<Spec id="rfc10017" sec="8.3" />） |
+| メモリ | 露出は実行中のコンテキストに限られるが、ページを再読み込みすると消える（<Spec id="rfc10017" sec="8.4" />） |
+| `localStorage` / `sessionStorage` / IndexedDB | 同じオリジンのスクリプトから読める（<Spec id="rfc10017" sec="8.5" />） |
+
+保管場所の工夫は「既存のトークンを盗まれにくくする」だけで、攻撃者が新しくトークンを取りに行くこと（<Spec id="rfc10017" sec="5.1.3" />）は防げません。これが、トークンをブラウザに置かない BFF が勧められる理由です。
+
+## よくある間違い
+
+- **SPA やスマホアプリにクライアントシークレットを埋め込む。** 取り出せるシークレットは秘密ではありません。public client として登録し、PKCE を使います。
+- **public client に `client_secret` を要求する認可サーバーの設定を「安全」だと考える。** 認可サーバーはそれを身元の証明として扱ってはなりません。
+- **Basic 認証で ID とシークレットを URL エンコードせずに送る。** 記号を含むシークレットで認証に失敗します。ライブラリに任せ、登録した方式を明示します。
+- **Basic ヘッダーとフォームの `client_secret` を両方送る。** 1 リクエストで使える認証方式は 1 つです。
+- **`private_key_jwt` の `aud` にトークンエンドポイントの URL を入れる。** RFC 10070 で禁止されました。issuer 識別子だけを入れます。
+- **ネイティブアプリで WebView にログイン画面を表示する。** 外部のブラウザかアプリ内ブラウザタブを使います。
+- **ループバックのリダイレクト URI に `localhost` を使う。** `127.0.0.1` か `[::1]` を使います。
+- **「SPA だからトークンは `localStorage`」で設計を終える。** 個人データを扱うなら、まず BFF を検討します。
+
+## まとめ
+
+- クライアントの種類は「資格情報を守れるか」で決まる。ユーザーの端末で動くアプリは public client。
+- public client は PKCE が必須で、シークレットに頼れない。リフレッシュトークンは認可サーバー側で再利用検知が必要。
+- confidential client の認証には、非対称暗号の方式（`private_key_jwt`・mTLS）が推奨される。`private_key_jwt` の `aud` は issuer 識別子だけ（RFC 10070）。
+- ネイティブアプリは外部のブラウザ（アプリ内ブラウザタブ）で認可し、埋め込み WebView は使わない。リダイレクトは claimed `https` を優先する。
+- ブラウザアプリは、業務・機密・個人データを扱うなら BFF が強く推奨される。ブラウザ内クライアントはそうしたアプリには推奨されない。
+
+## 次に読む
+
+<CardGrid>
+	<LinkCard title="認可コードフロー + PKCE" href="../authorization-code-pkce/" description="public client でも confidential client でも使う基本のフロー" />
+	<LinkCard title="アクセストークンとリフレッシュトークン" href="../tokens/" description="ローテーション・送信者制約・取り消し" />
+	<LinkCard title="Security BCP（RFC 9700）と OAuth 2.1" href="../security-bcp/" description="主な攻撃と対策の一覧" />
+	<LinkCard title="Go でクライアントクレデンシャルグラントを使って API を呼ぶ" href="../../../guides/client/client-credentials-go/" description="confidential client のサーバー間通信を実装する" />
+</CardGrid>

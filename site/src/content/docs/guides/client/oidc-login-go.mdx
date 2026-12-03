@@ -1,0 +1,208 @@
+---
+title: Go の Web アプリに OpenID Connect でログインを組み込む
+description: github.com/coreos/go-oidc と golang.org/x/oauth2 を使って、サーバーサイドの Go Web アプリに「OP でログイン」を安全に組み込む手順。ライブラリが検証しない nonce・UserInfo の sub・aud の扱いと、(iss, sub) によるユーザーの特定に焦点を当てる。
+sidebar:
+  order: 5
+specs: [oidc-core, oidc-discovery, oidc-rpinitiated, rfc9700, rfc7636, rfc9207]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+このガイドでは、サーバーサイドで動く Go の Web アプリ（confidential client）に、OpenID Connect の認可コードフローで「ログイン」を組み込みます。ライブラリには定番の [`github.com/coreos/go-oidc/v3`](https://pkg.go.dev/github.com/coreos/go-oidc/v3/oidc)（v3.21.0）と [`golang.org/x/oauth2`](https://pkg.go.dev/golang.org/x/oauth2) を使います。
+
+仕組みそのものは [OpenID Connect の全体像](../../../protocols/oidc/overview/)・[ID トークンの検証](../../../protocols/oidc/id-token/)・[Discovery と鍵のローテーション](../../../protocols/oidc/discovery/) で解説しています。このページは「何をどの順に書けばよいか」と「ライブラリに任せてはいけないところ」に絞ります。OAuth 2.0 の部分（`state` と PKCE）は [Go の Web アプリに認可コードフロー + PKCE を組み込む](../oauth-webapp-go/) とほぼ同じです。
+
+## 完成形
+
+<FileTree>
+- practice/oidc/login/
+  - login.go 設定、ログイン開始、コールバック、ID トークンと UserInfo の検証
+  - session.go (iss, sub) によるユーザーの特定、セッション、ログアウト
+  - login_test.go 偽の OP を使ったフロー全体と攻撃シナリオのテスト
+- learn/oidc/fakeop/
+  - fakeop.go テスト用の偽の OP（Discovery・JWK Set・トークンエンドポイント・UserInfo）
+</FileTree>
+
+コード全体は [practice/oidc/login](https://github.com/kyosu-1/authx/tree/main/practice/oidc/login) にあります。
+
+## ライブラリがやること・アプリがやること
+
+`go-oidc` のソースを読むと、ID トークンの検証（`IDTokenVerifier.Verify`）で確認するのは署名・`iss`・`aud`（に `client_id` が含まれるか）・`exp`（と `nbf`）です。ドキュメントにも「Verify は nonce を検証しない。それは呼び出し側の責任」と明記されています。
+
+| やること | 担当 | 根拠 |
+|---|---|---|
+| Discovery でメタデータを取得し、`issuer` の完全一致を確認する | `go-oidc`（`NewProvider`） | <Spec id="oidc-discovery" sec="4.3" anchor="ProviderConfigurationValidation" /> |
+| ID トークンの署名を `jwks_uri` の鍵で検証する。知らない `kid` なら鍵を取り直す | `go-oidc` | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" />, <Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> |
+| 署名アルゴリズムを、Discovery で OP が宣言した非対称鍵のアルゴリズムに限る | `go-oidc` | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| `iss` の完全一致、`aud` に `client_id` が含まれること、`exp` | `go-oidc` | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| 認可リクエストの URL の組み立て、PKCE、トークンリクエスト | `x/oauth2` | <Spec id="rfc7636" sec="4.2" /> |
+| `state`・`nonce`・`code_verifier` を生成し、ログインを始めたブラウザに紐づけてサーバー側に保存する | **アプリ** | <Spec id="rfc9700" sec="2.1.1" /> |
+| コールバックで `state`（と `iss` パラメータ）を検証する | **アプリ** | <Spec id="oidc-core" sec="3.1.2.7" anchor="AuthResponseValidation" />, <Spec id="rfc9207" sec="2.4" /> |
+| ID トークンの `nonce` が送った値と一致することを確認する | **アプリ** | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| `aud` に信頼していない受け取り手が含まれていないことを確認する | **アプリ** | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| （要求した場合）`acr`・`auth_time` を確認する | **アプリ** | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| UserInfo レスポンスの `sub` が ID トークンの `sub` と一致することを確認する | **アプリ** | <Spec id="oidc-core" sec="5.3.2" anchor="UserInfoResponse" /> |
+| ユーザーを `(iss, sub)` で特定する | **アプリ** | <Spec id="oidc-core" sec="5.7" anchor="ClaimStability" /> |
+| アプリ自身のセッションを作り、ログアウトで消す | **アプリ** | — |
+
+<Aside type="note" title="go-oidc の検証の細かい挙動（v3.21.0 のソースで確認）">
+- **`iss` の例外**: 期待する issuer が `https://accounts.google.com` のときだけ、Google が過去に返していた `accounts.google.com`（スキームなし）も受け入れます。それ以外は完全一致です。
+- **`exp` の境界**: 現在時刻が `exp` より後なら拒否します。`exp` とちょうど同じ時刻は受け入れます。仕様は「現在時刻が `exp` と同じかそれより後なら受け入れてはならない」（<Spec id="rfc7519" sec="4.1.4" />）なので、1 秒未満の差ですが厳密には仕様より緩い扱いです。
+- **`nbf` の猶予**: `nbf` があれば、時計のずれとして 5 分の猶予を固定で認めます。
+</Aside>
+
+## 手順
+
+<Steps>
+
+1. ### OP にクライアントを登録する
+
+   OP の管理画面などで、次の値を登録・取得します。
+
+   - **issuer 識別子**: 例 `https://accounts.example.com`。OP のドキュメントに書かれた値を、末尾のスラッシュまで正確に設定します。
+   - **リダイレクト URI**: 例 `https://app.example/callback`。OP は事前登録した値と完全一致で照合します（<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />）。
+   - **ログアウト後のリダイレクト URI**: 例 `https://app.example/`。RP-Initiated Logout を使うなら登録します。
+   - **クライアント ID とクライアントシークレット**。シークレットは環境変数やシークレットマネージャーで管理します。
+   - **クライアント認証方式**。ここでは `client_secret_basic` を使います。
+
+2. ### Discovery で OP の設定を取得する
+
+   <GoCode file="practice/oidc/login/login.go" region="setup" />
+
+   - `oidc.NewProvider` は `issuer + "/.well-known/openid-configuration"` を取得し、メタデータの `issuer` が渡した値と完全一致しなければエラーにします。エラーになったら、比較を緩めずに設定を見直してください。
+   - `end_session_endpoint` のように `go-oidc` が直接公開していないメタデータは `Provider.Claims` で読みます。
+   - `provider.Verifier` は `jwks_uri` の鍵をキャッシュする検証器を返します。アプリの起動時に 1 回作り、使い回します。
+   - テストなどで HTTP クライアントを差し替えるには `oidc.ClientContext` を使います。`x/oauth2` と同じ context キーを使うので、トークンリクエストにも効きます。
+
+3. ### ログイン開始ハンドラを書く
+
+   ログインのたびに `state`・`nonce`・`code_verifier` を新しく作り、**サーバー側に保存**します。ブラウザには推測できないランダムな ID だけを Cookie で渡します。
+
+   <GoCode file="practice/oidc/login/login.go" region="pending" />
+
+   <GoCode file="practice/oidc/login/login.go" region="login" />
+
+   `oidc.Nonce` は認可リクエストに `nonce` パラメータを付けるだけのオプションです。`scope` には `openid` が必須です（<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />）。Cookie の属性の意味は [OAuth のガイド](../oauth-webapp-go/) を参照してください。
+
+4. ### コールバックハンドラを書く
+
+   <GoCode file="practice/oidc/login/login.go" region="callback" />
+
+   順番が重要です。
+
+   1. 保留中のログイン試行を取り出したら、**すぐに消します**。同じコールバックの再送を受け付けないためです。
+   2. 認可レスポンスに `iss` パラメータがあれば、設定した issuer と照合します。OP がメタデータの `authorization_response_iss_parameter_supported` で `iss` パラメータへの対応を宣言しているなら、`iss` のないレスポンスも拒否しなければなりません（MUST、<Spec id="rfc9207" sec="2.4" />）。`x/oauth2` はこれを確認しません。
+   3. `state` を照合します。
+   4. `error` パラメータがあれば失敗として扱います。
+   5. `VerifierOption` で `code_verifier` を付けてコードを交換します。
+   6. ID トークンを検証します（次の手順）。
+   7. UserInfo からプロフィールを取得します。
+   8. `(iss, sub)` でユーザーを特定し、セッションを作ります。
+
+   ID トークンの検証が終わるまで、アクセストークンを含むすべてのトークンを使いません（<Spec id="rfc9700" sec="4.5.3.2" /> が `nonce` を注入対策に使う場合に求めていることでもあります）。
+
+5. ### ID トークンを検証し、nonce を照合する
+
+   <GoCode file="practice/oidc/login/login.go" region="verify" />
+
+   `go-oidc` に任せられない確認が 2 つあります。
+
+   - **`nonce`。** 送った値と一致しなければ拒否します（MUST）。比較は `subtle.ConstantTimeCompare` で行います。
+   - **信頼していない `aud`。** `go-oidc` は `aud` に `client_id` が含まれるかだけを確認します。仕様は、信頼していない受け取り手を含む ID トークンも拒否しなければならない（MUST）としているので、このアプリでは `aud` がすべて自分の `client_id` であることを要求します。
+
+   `go-oidc` が `nonce` を確認しないことは、テストでも確かめています。
+
+   <GoCode file="practice/oidc/login/login_test.go" region="test-gooidc-nonce" />
+
+   `max_age` や `acr_values` を送る場合は、ここで `idToken.Claims` から `auth_time` や `acr` を読み、同じように確認します（<Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> の手順 12・13）。
+
+6. ### UserInfo からプロフィールを取得する
+
+   <GoCode file="practice/oidc/login/login.go" region="userinfo" />
+
+   認可コードフローでは、`profile` や `email` スコープで要求したクレームは UserInfo エンドポイントから返ります（<Spec id="oidc-core" sec="5.4" anchor="ScopeClaims" />。ID トークンにも入れる OP は多いですが、必ずではありません）。
+
+   UserInfo レスポンスの `sub` は、ID トークンの `sub` と完全一致しなければ使ってはいけません（MUST、<Spec id="oidc-core" sec="5.3.2" anchor="UserInfoResponse" />）。`go-oidc` の `Provider.UserInfo` はこの確認をしないので、アプリ側で行います。
+
+7. ### (iss, sub) でユーザーを特定し、セッションを作る
+
+   <GoCode file="practice/oidc/login/session.go" region="users" />
+
+   `iss` と `sub` の組だけが、ユーザーの安定した一意な識別子です（<Spec id="oidc-core" sec="5.7" anchor="ClaimStability" />）。メールアドレスは表示や連絡のための属性として保存し、ログインのたびに更新します。データベースでは `(issuer, subject)` に UNIQUE 制約を付けます。
+
+   <GoCode file="practice/oidc/login/login_test.go" region="test-identity" />
+
+   ログインに成功したら、**新しい**セッション ID を発行します。ログイン前の Cookie を使い回すと、攻撃者があらかじめ仕込んだセッション ID で被害者をログインさせる「セッション固定攻撃」が成立します。
+
+   <GoCode file="practice/oidc/login/session.go" region="session" />
+
+   ID トークンの `exp` は、アプリのセッションの長さとは無関係です（<Spec id="oidc-core" sec="2" anchor="IDToken" />）。セッションの期限はアプリが決めます。
+
+8. ### ログアウトを実装する
+
+   <GoCode file="practice/oidc/login/session.go" region="logout" />
+
+   ログアウトは 2 段階です。
+
+   1. **アプリのセッションを消す。** これでこのアプリからは確実にログアウトします。
+   2. **OP にもログアウトを依頼する**（任意）。OP のセッションが残っていると、次に「ログイン」を押したときにパスワードなしでログインできてしまいます。共用端末などで問題になります。
+
+   OP へのログアウトの依頼は **RP-Initiated Logout 1.0**（<Spec id="oidc-rpinitiated" />）で標準化されています。RP はブラウザを OP の `end_session_endpoint` にリダイレクトし、次のパラメータを付けます（<Spec id="oidc-rpinitiated" sec="2" anchor="RPLogout" />）。
+
+   | パラメータ | 強さ | 意味 |
+   |---|---|---|
+   | `id_token_hint` | 推奨 | 以前に受け取った ID トークン。どのユーザーのログアウトかを OP に伝える |
+   | `client_id` | 任意 | `id_token_hint` を付けずに `post_logout_redirect_uri` を使うときなどに付ける |
+   | `post_logout_redirect_uri` | 任意 | ログアウト後に戻る先。事前に登録した値と完全一致しなければ、OP はリダイレクトしない |
+   | `state` | 任意 | ログアウト後のリダイレクトで、そのまま返される値 |
+
+   `post_logout_redirect_uri` を使うときは `id_token_hint` も付けることが推奨されています。付けないと、OP は（ほかに正当性を確認する手段がない限り）リダイレクトしません（<Spec id="oidc-rpinitiated" sec="3" anchor="RedirectionAfterLogout" />）。仕様は、OP にリダイレクトする前に RP 側でローカルにログアウトするかどうかを RP に委ねていますが、OP からの通知は届かないこともあるので、このサイトでは**先にアプリのセッションを消す**ことをおすすめします。
+
+   <GoCode file="practice/oidc/login/login_test.go" region="test-logout" />
+
+9. ### テストで攻撃シナリオを確かめる
+
+   `learn/oidc/fakeop` の偽の OP は、`httptest` の TLS サーバーとして Discovery・JWK Set・トークンエンドポイント・UserInfo を提供し、発行する ID トークンを書き換えるフックを持っています。これを使って、問題のある ID トークンや UserInfo レスポンスでログインできないことを確かめます。
+
+   <GoCode file="practice/oidc/login/login_test.go" region="test-attacks" />
+
+   ```sh
+   go test ./practice/oidc/login/
+   ```
+
+</Steps>
+
+## チェックリスト
+
+- [ ] issuer 識別子は OP のドキュメントどおりに設定し、Discovery の `issuer` の不一致を無視していない
+- [ ] `scope` に `openid` を含めている
+- [ ] `state`・`nonce`・`code_verifier` をログインのたびに新しく生成し、サーバー側に保存している
+- [ ] コールバックで保留中のログイン試行を即座に削除している
+- [ ] `state` を検証してからコードを交換している
+- [ ] ID トークンを検証し、`nonce` を自分で照合している
+- [ ] `aud` に信頼していない受け取り手が含まれていれば拒否している
+- [ ] UserInfo の `sub` を ID トークンの `sub` と照合している
+- [ ] ユーザーを `(iss, sub)` で特定し、メールアドレスで特定・統合していない
+- [ ] ログイン成功時に新しいセッション ID を発行している
+- [ ] ログアウトは POST で受け付け、アプリのセッションを先に消している
+- [ ] 認可コード・トークン・ID トークンをログに出していない
+
+## 本番に持ち込む前の注意
+
+<Aside type="caution" title="この例を本番に持ち込む前に">
+- 保留中のログイン試行・セッション・ユーザーはメモリ上の map に保存しています。複数台で動かす場合は Redis やデータベースに置き換え、期限切れのエントリを掃除してください。
+- `SecureCookie` は本番（HTTPS）では必ず `true` にします。`__Host-` 接頭辞が付き、`Secure` 属性が付きます。
+- `oidc.NewProvider` は起動時に OP に問い合わせます。OP に一時的に到達できないときの再試行と、起動失敗時のアラートを用意してください。
+- `go-oidc` の鍵のキャッシュは、時間の経過では更新されません。OP が漏えいした鍵を削除したときにすばやく追従したい場合は、[Discovery と鍵のローテーション](../../../protocols/oidc/discovery/) を参考に `Provider` を定期的に作り直すなどしてください。
+- OP からのログアウト通知（他のアプリでログアウトしたら、このアプリからもログアウトさせる）が必要なら、OpenID Connect Back-Channel Logout などの仕様を検討します。
+</Aside>
+
+## 次に読む
+
+- [ID トークンの検証](../../../protocols/oidc/id-token/): 各検証手順の仕様上の根拠と、防いでいる攻撃
+- [Discovery と鍵のローテーション](../../../protocols/oidc/discovery/): メタデータの検証と、鍵のキャッシュの考え方
+- [OpenID Connect の全体像](../../../protocols/oidc/overview/): アクセストークンだけでログインさせてはいけない理由

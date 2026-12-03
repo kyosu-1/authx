@@ -123,6 +123,9 @@ func TestRejectAlgorithmConfusion(t *testing.T) {
 
 // #endregion attack-confusion
 
+// #region attack-jku
+// トークン自身が「この鍵で検証して」と指定する jku / jwk ヘッダは信用しない（RFC 8725 §3.10）。
+// 攻撃者は自分の鍵で署名し、その公開鍵の置き場所（jku）や公開鍵そのもの（jwk）を添えられるからだ。
 func TestRejectEmbeddedKeyHeaders(t *testing.T) {
 	for _, h := range []string{
 		`{"alg":"ES256","jku":"https://attacker.example/jwks"}`,
@@ -140,6 +143,8 @@ func TestRejectEmbeddedKeyHeaders(t *testing.T) {
 	}
 }
 
+// #endregion attack-jku
+
 func TestParseCompactMalformed(t *testing.T) {
 	for _, tok := range []string{
 		"a.b",
@@ -147,6 +152,11 @@ func TestParseCompactMalformed(t *testing.T) {
 		"eyJhbGciOiJFUzI1NiJ9=.e30.AA", // パディング付き
 		"eyJhbGciOiJFUzI1NiJ9.e3+.AA",  // base64url 以外の文字
 		base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT"}`)) + ".e30.AA", // alg なし
+		// 署名の途中に改行や空白を入れたもの。Go の base64 デコーダは \r\n を読み飛ばすので、
+		// 文字の確認をしないと「正しい署名」として通ってしまう（RFC 7515 §5.2 手順 7）
+		rfc7515A3Token[:len(rfc7515A3Token)-10] + "\r\n" + rfc7515A3Token[len(rfc7515A3Token)-10:],
+		rfc7515A3Token[:len(rfc7515A3Token)-10] + " " + rfc7515A3Token[len(rfc7515A3Token)-10:],
+		rfc7515A3Token + "\n",
 	} {
 		if _, err := ParseCompact(tok); err == nil {
 			t.Errorf("ParseCompact(%q) should fail", tok)
@@ -308,6 +318,29 @@ func TestParseAndValidate(t *testing.T) {
 	}
 }
 
+// 1 つの鍵は 1 つのアルゴリズムだけで使う（RFC 8725 §3.1）。
+// alg のない RSA 鍵は、許可リストに RS256 と PS256 の両方があるとどちらの鍵か決められないので使わない。
+func TestRSAKeyWithoutAlgIsBoundToOneAlgorithm(t *testing.T) {
+	jws, err := ParseCompact(rfc7515A2Token) // RS256
+	if err != nil {
+		t.Fatal(err)
+	}
+	noAlg := mustJWK(t, rfc7515A2JWK) // JWK に alg がない
+	if err := jws.Verify(noAlg, []string{"RS256"}); err != nil {
+		t.Fatalf("RS256 only: %v", err)
+	}
+	if err := jws.Verify(noAlg, []string{"RS256", "PS256"}); !errors.Is(err, ErrNoMatchingKey) {
+		t.Fatalf("RS256+PS256, key without alg: err = %v, want ErrNoMatchingKey", err)
+	}
+	if _, err := jws.VerifyWithSet(&JWKSet{Keys: []*JWK{noAlg}}, []string{"RS256", "PS256"}); !errors.Is(err, ErrNoMatchingKey) {
+		t.Fatalf("VerifyWithSet: err = %v, want ErrNoMatchingKey", err)
+	}
+	withAlg := mustJWK(t, strings.Replace(rfc7515A2JWK, `{"kty":"RSA"`, `{"kty":"RSA","alg":"RS256"`, 1))
+	if err := jws.Verify(withAlg, []string{"RS256", "PS256"}); err != nil {
+		t.Fatalf("RS256+PS256, key with alg RS256: %v", err)
+	}
+}
+
 func TestPS256AndEd25519(t *testing.T) {
 	// PS256
 	rk, _ := rsa.GenerateKey(rand.Reader, 2048)
@@ -334,5 +367,27 @@ func TestPS256AndEd25519(t *testing.T) {
 	}
 	if !strings.HasPrefix(okp, `{"kty":"OKP"`) {
 		t.Fatal("unreachable")
+	}
+}
+
+// 巨大な exp・nbf は int64 への変換でオーバーフローし、遠い過去・未来に化けうる。
+// 解析の段階で範囲外として拒否されることを確かめる。
+func TestNumericDateOutOfRange(t *testing.T) {
+	for _, in := range []string{`1e19`, `-1e19`, `253402300800`, `"1700000000"`} {
+		var d NumericDate
+		if err := json.Unmarshal([]byte(in), &d); err == nil {
+			t.Errorf("NumericDate %s: accepted, want error", in)
+		}
+	}
+	var d NumericDate
+	if err := json.Unmarshal([]byte(`1700000000.5`), &d); err != nil {
+		t.Fatalf("valid NumericDate rejected: %v", err)
+	}
+	if got := d.Time(); got.Unix() != 1700000000 || got.Nanosecond() != 500000000 {
+		t.Errorf("Time() = %v", got)
+	}
+	var c Claims
+	if err := decodeJSONObject([]byte(`{"nbf":1e19}`), &c); err == nil {
+		t.Error("claims with nbf=1e19 accepted, want error")
 	}
 }

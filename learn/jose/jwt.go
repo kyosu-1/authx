@@ -14,6 +14,22 @@ import (
 // NumericDate は 1970-01-01T00:00:00Z からの秒数（RFC 7519 §2）。小数も許される。
 type NumericDate float64
 
+// maxNumericDate は受け入れる NumericDate の絶対値の上限（9999-12-31T23:59:59Z）。
+// 巨大な値を int64 に変換するとオーバーフローして遠い過去・未来に化けるので、解析の時点で拒否する。
+const maxNumericDate = 253402300799
+
+func (d *NumericDate) UnmarshalJSON(b []byte) error {
+	var f float64
+	if err := json.Unmarshal(b, &f); err != nil {
+		return errors.New("NumericDate must be a JSON number")
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > maxNumericDate {
+		return fmt.Errorf("NumericDate out of range: %v", f)
+	}
+	*d = NumericDate(f)
+	return nil
+}
+
 func (d NumericDate) Time() time.Time {
 	sec, frac := math.Modf(float64(d))
 	return time.Unix(int64(sec), int64(frac*1e9)).UTC()
@@ -90,6 +106,7 @@ var (
 //  2. typ を確認する（指定がある場合）
 //  3. 署名が正しいと分かってから、ペイロードを JSON として解釈する
 //  4. iss / aud / exp / nbf を確認する
+//  5. 検証を通ったものだけを claims に読み込む
 func ParseAndValidate(token string, keys *JWKSet, opts ValidateOptions, claims any) (*JWS, error) {
 	jws, err := ParseCompact(token)
 	if err != nil {
@@ -101,15 +118,17 @@ func ParseAndValidate(token string, keys *JWKSet, opts ValidateOptions, claims a
 	if opts.Typ != "" && !typEqual(jws.Header.Typ, opts.Typ) {
 		return nil, fmt.Errorf("%w: %q", ErrTyp, jws.Header.Typ)
 	}
-	if err := json.Unmarshal(jws.Payload, claims); err != nil {
-		return nil, fmt.Errorf("jwt: payload is not a JSON object: %w", err)
-	}
+	// 検証に使う登録済みクレームは、メンバー名の完全一致で読む（RFC 7519 §7.3）
 	var reg Claims
-	if err := json.Unmarshal(jws.Payload, &reg); err != nil {
-		return nil, fmt.Errorf("jwt: invalid registered claims: %w", err)
+	if err := decodeJSONObject(jws.Payload, &reg); err != nil {
+		return nil, fmt.Errorf("jwt: invalid claims set: %w", err)
 	}
 	if err := reg.Validate(opts); err != nil {
 		return nil, err
+	}
+	// 呼び出し側の型（独自クレームを含む構造体など）への読み込みは encoding/json に任せる
+	if err := json.Unmarshal(jws.Payload, claims); err != nil {
+		return nil, fmt.Errorf("jwt: payload is not a JSON object: %w", err)
 	}
 	return jws, nil
 }

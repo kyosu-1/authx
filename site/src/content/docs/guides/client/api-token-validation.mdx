@@ -1,0 +1,185 @@
+---
+title: Go の API で JWT アクセストークンを検証する
+description: github.com/lestrrat-go/jwx/v3 を使って、Go の HTTP API（リソースサーバー）を JWT アクセストークン（RFC 9068）で保護する手順。JWKS のキャッシュと取り直しの制限、アルゴリズムの許可リスト、typ・iss・aud・exp の検証、スコープによる認可、RFC 6750 のエラー応答までを、ライブラリがやってくれないことを中心に解説する。
+sidebar:
+  order: 4
+specs: [rfc9068, rfc6750, rfc8725, rfc7515, rfc7517, rfc8414, rfc8693, rfc9110, rfc9700, rfc9701, rfc7662, rfc9449, rfc9728, oidc-core]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+import GoCode from '../../../../components/GoCode.astro';
+
+このガイドでは、Go で書いた HTTP API を、認可サーバーが発行する **JWT アクセストークン**で保護します。リクエストの `Authorization: Bearer ...` からトークンを取り出し、署名とクレームを検証し、スコープで認可を判断して、失敗したら仕様どおりのエラーを返すミドルウェアを作ります。ライブラリには [`github.com/lestrrat-go/jwx/v3`](https://pkg.go.dev/github.com/lestrrat-go/jwx/v3)（v3.5.1）を使います。
+
+JWT アクセストークンの仕組みと検証手順の根拠は [JWT アクセストークン（RFC 9068）](../../../protocols/jose/jwt-access-token/) で、JWT 全般の攻撃は [JWT を安全に検証する](../../../protocols/jose/jwt-validation/) で解説しています。このページは「何をどう設定し、どう書けばよいか」に絞ります。
+
+<Aside type="note" title="前提">
+- 認可サーバーは RFC 9068 の JWT アクセストークン（`typ: at+jwt`）を、公開鍵方式（ここでは `ES256`）で署名して発行する。
+- 認可サーバーのメタデータ（<Spec id="rfc8414" />）から、`issuer` と `jwks_uri` が分かっている。
+- アクセストークンが参照型（opaque）の場合は、このガイドではなくイントロスペクション（RFC 7662）を使う。
+</Aside>
+
+## 完成形
+
+<FileTree>
+- practice/api/jwtmiddleware/
+  - validator.go 設定、JWKS のキャッシュ、トークンの検証
+  - middleware.go Bearer トークンの取り出し、認証・スコープのミドルウェア、エラー応答
+  - jwtmiddleware_test.go 偽の認可サーバー（httptest）を使ったテスト。拒否すべきトークンの一覧を含む
+</FileTree>
+
+コード全体は [practice/api/jwtmiddleware](https://github.com/kyosu-1/authx/tree/main/practice/api/jwtmiddleware) にあります。
+
+## ライブラリがやること・アプリがやること
+
+jwx は署名の検証、JWK Set の取得とキャッシュ、標準クレームの確認を引き受けてくれます。しかし、**どのトークンを受け入れるかを決めるのはアプリ**です。jwx の既定の動作のままでは足りない点がいくつもあります。
+
+| やること | 担当 | 根拠 |
+|---|---|---|
+| JWS の解析と署名の検証 | ライブラリ | <Spec id="rfc7515" sec="5.2" /> |
+| JWK Set の取得・キャッシュ・定期的な更新（`jwk.Cache`） | ライブラリ | — |
+| `iss`・`aud`・`exp`・`nbf` の確認（**オプションで指定したときだけ**） | ライブラリ | <Spec id="rfc9068" sec="4" /> |
+| 期待する `issuer`・`aud`・`jwks_uri` を設定で決める（トークンのヘッダからは決めない） | **アプリ** | <Spec id="rfc9068" sec="4" />・<Spec id="rfc8725" sec="3.8" /> |
+| 受け入れるアルゴリズムを許可リストで決め、鍵の `use`・`alg`・種類と照合する | **アプリ** | <Spec id="rfc8725" sec="3.1" /> |
+| `typ` が `at+jwt` であることを確かめる（jwx の `jwt.Parse` は既定では `typ` を見ない） | **アプリ** | <Spec id="rfc9068" sec="4" /> |
+| `exp` などの必須クレームが**あること**を確かめる（jwx は既定では `exp` がなくても通す） | **アプリ** | <Spec id="rfc9068" sec="2.2" /> |
+| 未知の `kid` での JWK Set の取り直しと、その頻度の制限 | **アプリ** | <Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> |
+| スコープによる認可 | **アプリ** | <Spec id="rfc9068" sec="4" /> |
+| `WWW-Authenticate` ヘッダ付きのエラー応答 | **アプリ** | <Spec id="rfc6750" sec="3" /> |
+
+## 手順
+
+<Steps>
+
+1. ### 設定を決める
+
+   リソースサーバーが「どのトークンを受け入れるか」を、すべて設定として先に決めます。
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="config" />
+
+   - **`Issuer`**: 認可サーバーのメタデータの `issuer` を**そのまま**使います。`iss` は完全一致で比較されるので（<Spec id="rfc9068" sec="4" />）、末尾の `/` の有無まで合わせます。
+   - **`JWKSURL`**: メタデータの `jwks_uri` です。トークンの `jku` ヘッダなどから決めてはいけません（<Spec id="rfc8725" sec="3.10" />）。
+   - **`Audience`**: この API の識別子です。認可サーバーと取り決めた値（クライアントがトークンリクエストの `resource` パラメータに指定する値など）を使います。複数の API で同じ値を使い回さないでください（<Spec id="rfc9068" sec="5" />）。
+   - **`Algorithms`**: 認可サーバーが実際に使っているアルゴリズムだけを入れます。
+   - **`Leeway`**: 時計のずれの猶予です。数分以内にします（<Spec id="rfc9068" sec="4" />）。
+
+2. ### JWK Set のキャッシュを用意する
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="new-validator" />
+
+   ポイントは次のとおりです。
+
+   - **`none` と HMAC を設定ミスとして拒否します。** 公開鍵の JWK Set で検証する API に、共通鍵のアルゴリズムは不要です。許可リストに入っていると、アルゴリズム混同攻撃の入り口になります（<Spec id="rfc8725" sec="2.1" />）。
+   - **`jwk.Cache` は、HTTP の `Cache-Control` を見ながら JWK Set を定期的に取り直します。** `WithMinInterval`・`WithMaxInterval` で、その間隔を 15 分〜24 時間に収めています。上限を設けるのは、認可サーバーが JWK Set から**削除した**鍵を、いつまでも信用し続けないためです。
+   - **`WithStrictKeySetParsing(false)` を指定します。** jwx v3 の既定では、JWK Set の中に 1 つでも解析できない鍵（新しい種類の鍵など）があると、JWK Set 全体の読み込みが失敗します。<Spec id="rfc7517" sec="5" /> は、理解できない鍵は無視すべき（SHOULD）としているので、それに合わせます。認可サーバーが将来、新しい種類の鍵を追加しても API が止まらなくなります。
+   - **`Register` は最初の取得が終わるまで待ちます。** 起動時に JWK Set を取得できなければ、エラーとして起動を止めます。
+
+3. ### 鍵の選び方を自分で決める
+
+   jwx には `jws.WithKeySet` という、JWK Set を渡すだけで検証できるオプションもあります。ただし、鍵の選び方（`kid` が必須か、鍵の `alg` がない場合にどうするか、知らない `kid` のときに取り直すか）が暗黙になります。このガイドでは `jws.KeyProvider` を実装し、**トークンのヘッダから鍵を選ぶ手順をすべて明示**します。
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="key-provider" />
+
+   - **`alg` は許可リストで確かめます**（<Spec id="rfc8725" sec="3.1" />）。`none`・`HS256`・許可していない `RS256` などはここで止まります。
+   - **鍵は設定した `jwks_uri` の JWK Set からだけ探します。** `jku`・`x5u`・`jwk` ヘッダは見ません。
+   - **知らない `kid` が来たら JWK Set を取り直します**が、取り直しは `MinRefreshInterval`（既定 1 分）に 1 回までです。`jwk.Cache.Refresh` 自体には頻度の制限がないので、デタラメな `kid` を大量に送られると、そのたびに認可サーバーへリクエストが飛んでしまいます。
+   - **鍵が署名用で、トークンの `alg` に使えるものかを確かめます。** `use` が `enc` の鍵や、JWK の `alg` がトークンの `alg` と違う鍵、種類の合わない鍵（RSA 鍵で `ES256` など）は使いません。1 つの鍵は 1 つのアルゴリズムだけで使います（<Spec id="rfc8725" sec="3.1" />）。JWK に `alg` がない RSA 鍵は、許可リストに `RS256` と `PS256` の両方があると、どちらの鍵か決められないので使いません。
+
+4. ### トークンを検証する
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="validate" />
+
+   - **最初に `typ` を確かめます。** jwx の `jwt.Parse` は既定では `typ` を確かめないので、自分で確かめます。`at+jwt` でなければ、ID トークンなど別の種類の JWT です（<Spec id="rfc9068" sec="4" />）。この時点ではまだ署名を検証していませんが、ここで見るのは「拒否する理由」だけなので問題ありません。署名が正しくても `typ` が違えば拒否するし、`typ` が正しくても署名が正しくなければ次の手順で拒否します。
+   - **`jwt.WithIssuer` は完全一致、`jwt.WithAudience` は `aud` に含まれるかを確かめます。** これらはオプションを渡したときだけ確認されます。
+   - **`jwt.WithRequiredClaim(jwt.ExpirationKey)` を忘れないでください。** jwx は、`exp` が**過ぎている**トークンは拒否しますが、`exp` が**ない**トークンは既定では受け入れます。JWT アクセストークンでは `exp` は必須です（<Spec id="rfc9068" sec="2.2" />）。テスト（`TestJWXDoesNotRequireExpByDefault`）でこの既定の動作を確かめています。
+   - `sub`・`iat`・`jti`・`client_id` も <Spec id="rfc9068" sec="2.2" /> の必須クレームなので、あることを確かめます（<Spec id="rfc9701" sec="8.1" />）。
+   - `scope` はスペース区切りの文字列です（<Spec id="rfc8693" sec="4.2" />）。
+
+5. ### Authorization ヘッダからトークンを取り出す
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="bearer" />
+
+   - トークンは `Authorization: Bearer <トークン>` で受け取ります。リソースサーバーはこの方法に対応しなければなりません（MUST、<Spec id="rfc6750" sec="2.1" />）。
+   - 認証方式の名前（`Bearer`）は大文字小文字を区別しません（<Spec id="rfc9110" sec="11.1" />）。`bearer` も受け付けます。
+   - このミドルウェアは、URL のクエリパラメータ（`?access_token=...`）でトークンを受け付けません。クエリに入ったトークンはログや履歴に残ります。<Spec id="rfc9700" sec="4.3.2" /> は、クライアントはアクセストークンを URI のクエリで渡してはならない（MUST NOT）としています。
+
+6. ### 認証のミドルウェアを書く
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="authenticate" />
+
+   エラー応答は <Spec id="rfc6750" sec="3.1" /> に従って使い分けます。
+
+   | 状況 | ステータス | `WWW-Authenticate` | 根拠 |
+   |---|---|---|---|
+   | 認証情報がない（ヘッダがない、`Basic` など別の方式） | 401 | `Bearer realm="photos"`（エラーコードなし） | <Spec id="rfc6750" sec="3.1" /> の最後の段落: エラー情報を含めるべきでない（SHOULD NOT） |
+   | `Authorization: Bearer` の書式が壊れている | 400 | `error="invalid_request"` | <Spec id="rfc6750" sec="3.1" />: 400 で応答すべき（SHOULD） |
+   | トークンが無効（期限切れ、署名不正、`aud` 違いなど） | 401 | `error="invalid_token"` | <Spec id="rfc6750" sec="3.1" />・<Spec id="rfc9068" sec="4" />: `invalid_token` は必須（MUST） |
+   | トークンは有効だがスコープが足りない | 403 | `error="insufficient_scope", scope="..."` | <Spec id="rfc6750" sec="3.1" />: 403 で応答すべき（SHOULD）、`scope` を含めてもよい（MAY） |
+
+   **検証に失敗した理由はログにだけ残し、クライアントには固定の文言だけを返します。** 「署名が不正」「`aud` が違う」といった詳細は、攻撃者にとってのヒントになります。また、ログにトークンそのものを書かないようにします。
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="challenge" />
+
+   `WWW-Authenticate` の値には、使ってよい文字が決まっています（<Spec id="rfc6750" sec="3" />）。トークンやエラーの詳細を埋め込むと、引用符などで書式が壊れることがあるので、固定の文字列だけを使います。
+
+7. ### スコープで認可する
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="require-scope" />
+
+   トークンが有効でも、そのリクエストに必要なスコープを持っているとは限りません。`scope` などの認可に関わるクレームを使って、リクエストを許可するかを判断します（SHOULD、<Spec id="rfc9068" sec="4" />）。
+
+8. ### ルーティングに組み込む
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="wiring" />
+
+   すべてのエンドポイントを `Authenticate` で包み、エンドポイントごとに `RequireScope` で必要なスコープを指定します。「認証を付け忘れたエンドポイント」を作らないよう、個別に付けるのではなく、API 全体を包む形をおすすめします。
+
+9. ### 攻撃のテストを書く
+
+   正常系だけでなく、**受け入れてはいけないトークンがすべて拒否されること**をテストします。偽の認可サーバーは `httptest` で立て、鍵はテストの中で生成します。
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="rejected-tokens-test" />
+
+   エラー応答のヘッダは、文字列として完全に一致することを確かめます。
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="challenge-test" />
+
+   鍵のローテーションへの追従と、取り直しの頻度の制限もテストします。
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="rotation-test" />
+
+</Steps>
+
+## チェックリスト
+
+- [ ] `Issuer`・`JWKSURL` を認可サーバーのメタデータから設定している（トークンのヘッダからは決めない）
+- [ ] `Audience` はこの API 固有の値で、`aud` に含まれることを確かめている
+- [ ] アルゴリズムの許可リストに `none` や HMAC が入っていない
+- [ ] `typ` が `at+jwt`（または `application/at+jwt`）であることを確かめている
+- [ ] `exp` を必須にしている（jwx の既定では必須でない）
+- [ ] 未知の `kid` での JWK Set の取り直しに頻度の上限がある
+- [ ] JWK Set の定期的な更新に上限の間隔がある（削除された鍵を使い続けない）
+- [ ] 認証情報なし / 書式不正 / 無効なトークン / スコープ不足で、ステータスと `WWW-Authenticate` を使い分けている
+- [ ] 検証の失敗理由とトークンをクライアントに返さず、トークンをログに残していない
+- [ ] 拒否すべきトークン（期限切れ、`exp` なし、別の `aud`・`iss`、`typ` 違い、`alg: none`、HS256 への差し替え、未知の鍵）のテストがある
+
+## 本番に持ち込む前の注意
+
+<Aside type="caution" title="本番前に確認すること">
+- **取り消しは期限まで反映されません。** JWT アクセストークンは自己完結しているので、認可サーバーで取り消しても、このミドルウェアは期限まで受け入れます。アクセストークンの寿命を短くするか、即時の取り消しが必要なエンドポイントではイントロスペクション（<Spec id="rfc7662" />）を使います。
+- **送信者制約トークン（DPoP・mTLS）には対応していません。** 認可サーバーが DPoP（<Spec id="rfc9449" />）で送信者制約したトークンを発行する場合、トークンは `Authorization: DPoP ...` で送られ、リクエストごとの DPoP proof の検証が必要です。<Spec id="rfc9700" sec="4.9.3" /> は、トークンの再利用を防ぐために送信者制約トークンを使うべき（SHOULD）としています。
+- **トークンは秘密情報として扱います。** リソースサーバーはアクセストークンを平文で保存・転送しないようにしなければなりません（MUST、<Spec id="rfc9700" sec="4.9.3" />）。アクセスログやエラーレポートに `Authorization` ヘッダが残らないか確認してください。
+- **時刻を同期します。** `exp` の判定はサーバーの時計に依存します。NTP などで時刻を合わせ、猶予は数分以内にとどめます。
+- **認可サーバーが複数ある場合**は、`Validator` を発行者ごとに用意し、`iss` ごとに鍵と検証ルールを分けます。ある発行者の鍵で、別の発行者を名乗るトークンを受け入れてはいけません（<Spec id="rfc8725" sec="3.8" />）。
+- **Protected Resource Metadata**（<Spec id="rfc9728" />）を公開している API では、`WWW-Authenticate` に `resource_metadata` パラメータを付けて、クライアントがメタデータを見つけられるようにできます（<Spec id="rfc9728" sec="5.1" />）。
+</Aside>
+
+## 次に読む
+
+- [JWT アクセストークン（RFC 9068）](../../../protocols/jose/jwt-access-token/): 検証手順の根拠と、ID トークンとの取り違え
+- [JWT を安全に検証する](../../../protocols/jose/jwt-validation/): JWT 全般の攻撃と対策、鍵のローテーション
+- [アクセストークンとリフレッシュトークン](../../../protocols/oauth/tokens/): Bearer トークンの送り方、寿命、取り消し
+- 実務用例の全体: [`practice/api/jwtmiddleware`](https://github.com/kyosu-1/authx/tree/main/practice/api/jwtmiddleware)

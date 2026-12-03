@@ -108,7 +108,8 @@ type JWKSet struct {
 }
 
 // ParseJWKSet は JWK Set を解析する。解釈できない鍵（未対応の kty など）は
-// 無視しなければならない（RFC 7517 §5）ので、エラーにせず読み飛ばす。
+// 無視すべき（SHOULD、RFC 7517 §5）なので、エラーにせず読み飛ばす。
+// こうしておくと、発行者が新しい種類の鍵を JWKS に追加しても検証側が壊れない。
 func ParseJWKSet(data []byte) (*JWKSet, error) {
 	var raw struct {
 		Keys []json.RawMessage `json:"keys"`
@@ -132,7 +133,8 @@ func ParseJWKSet(data []byte) (*JWKSet, error) {
 
 // #region lookup
 // Candidates は JWS ヘッダの kid と alg に合う署名検証用の鍵を返す。
-func (s *JWKSet) Candidates(kid, alg string) []*JWK {
+// allowedAlgs は検証側の許可リスト（alg のない RSA 鍵の扱いに使う。keyMatchesAlg を参照）。
+func (s *JWKSet) Candidates(kid, alg string, allowedAlgs []string) []*JWK {
 	var out []*JWK
 	for _, k := range s.Keys {
 		if kid != "" && k.Kid != kid {
@@ -141,7 +143,7 @@ func (s *JWKSet) Candidates(kid, alg string) []*JWK {
 		if k.Use != "" && k.Use != "sig" { // 暗号化用の鍵で署名を検証しない
 			continue
 		}
-		if !keyMatchesAlg(k, alg) {
+		if !keyMatchesAlg(k, alg, allowedAlgs) {
 			continue
 		}
 		out = append(out, k)
