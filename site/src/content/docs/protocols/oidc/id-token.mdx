@@ -4,7 +4,7 @@ description: ID トークンに何が入っていて、RP はそれをどの順�
 sidebar:
   order: 2
 specs: [oidc-core, rfc9700, rfc7519, rfc7515, rfc8725, rfc6749]
-verified: 2026-12-04
+verified: 2026-12-06
 audience: client
 ---
 
@@ -182,7 +182,7 @@ OP の issuer 識別子（通常は Discovery で取得し、検証したもの�
 
 <GoCode file="learn/oidc/nonce.go" region="nonce" />
 
-<Spec id="oidc-core" sec="15.5.2" anchor="NonceNotes" /> は、`nonce` はセッションごとの状態を含み、攻撃者に推測できないものである必要があるとし、サーバー側に状態を持たない構成向けの方法も紹介しています。乱数を HttpOnly のセッション Cookie に保存し、そのハッシュを `nonce` として送る方法です。ID トークンが返ってきたら、Cookie の値のハッシュと比べます。
+<Spec id="oidc-core" sec="15.5.2" anchor="NonceNotes" /> は、`nonce` はセッションごとの状態を含み、攻撃者に推測できないものである必要があるとし、その実現方法の 1 つとして、Web サーバーで動くクライアント（Web Server Clients）向けの方法を紹介しています。暗号学的な乱数を HttpOnly のセッション Cookie に保存し、その暗号学的ハッシュを `nonce` として送る方法です。この方法なら、`nonce` をサーバー側に保存せずに済みます。ID トークンが返ってきたら、その `nonce` を Cookie の値のハッシュと比べます。
 
 <GoCode file="learn/oidc/nonce.go" region="nonce-hash" />
 

@@ -1,0 +1,226 @@
+---
+title: Discovery and key rotation
+description: Where does an RP get the OP's endpoints and public keys, and what does it check before trusting them? Covers OpenID Connect Discovery issuer validation, fetching keys from jwks_uri, keeping up with signing key rotation, and caching, with attack scenarios and working code.
+sidebar:
+  order: 3
+specs: [oidc-discovery, oidc-core, oidc-rpinitiated, rfc8414, rfc7517]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+To validate an ID token, the RP must know which OP it trusts (the issuer identifier) and that OP's public keys. **OpenID Connect Discovery** is a mechanism where the OP publishes the locations of its endpoints and public keys as JSON (<Spec id="oidc-discovery" />).
+
+It is convenient, but if you trust the fetched metadata as it is, you may accept an ID token signed with an attacker's key. This article looks at **what an RP checks** in the Discovery result before using it, and how the RP keeps up when the OP swaps its signing keys.
+
+<Aside type="tip" title="What you will learn">
+- How to fetch `/.well-known/openid-configuration` and what the metadata contains
+- Why you must check the metadata's `issuer` for an exact match (an impersonation attack)
+- How to fetch public keys from `jwks_uri` and keep up with key rotation
+- How to think about caching metadata and public keys
+</Aside>
+
+## The chain of trust
+
+An RP can trust an ID token only when every link in the following chain holds.
+
+```mermaid
+flowchart TD
+    A["Issuer identifier in the RP's configuration<br/>https://op.example"] -->|"Fetch issuer + /.well-known/openid-configuration<br/>over TLS (validate the certificate)"| B["OP metadata"]
+    B -->|"metadata.issuer == configured issuer<br/>(exact match)"| C["Endpoints such as jwks_uri"]
+    C -->|"Fetch jwks_uri over TLS"| D["OP's public keys (JWK Set)"]
+    D -->|"Validate the signature"| E["ID token"]
+    A -->|"iss == configured issuer<br/>(exact match)"| E
+```
+
+The starting point is the **issuer identifier the RP configured itself**. From there you follow TLS and exact-match comparisons in turn to confirm that the public keys and the ID token are genuine. If you skip even one check, the chain breaks.
+
+## The issuer identifier
+
+An issuer identifier is a URL that identifies the OP. It uses the `https` scheme, contains the scheme, host, and optionally a port and path, and contains no query or fragment (<Spec id="oidc-core" sec="1.2" anchor="Terminology" />). It is case sensitive, and **the path is part of the identifier**. One host can run several issuers (for example in a multi-tenant setup), and `https://example.com` and `https://example.com/sales` are different issuers (<Spec id="oidc-core" sec="16.15" anchor="IssuerIdentifier" />).
+
+The RP **decides in advance** which OP's issuer identifier to use, in a configuration file or an environment variable. A mechanism to find the OP from user input, based on the domain of an email address (Issuer Discovery using WebFinger), is also defined, but it is OPTIONAL, and you do not use it when you already know the issuer (<Spec id="oidc-discovery" sec="2" anchor="IssuerDiscovery" />).
+
+## Fetching the metadata
+
+<Steps>
+
+1. **Build the URL.** An OP that supports Discovery MUST publish JSON at the path made by appending `/.well-known/openid-configuration` to the issuer identifier (<Spec id="oidc-discovery" sec="4" anchor="ProviderConfig" />). If the issuer has a path, remove the trailing `/` before appending (MUST, <Spec id="oidc-discovery" sec="4.1" anchor="ProviderConfigurationRequest" />).
+
+   | Issuer identifier | Metadata URL |
+   |---|---|
+   | `https://example.com` | `https://example.com/.well-known/openid-configuration` |
+   | `https://example.com/issuer1` | `https://example.com/issuer1/.well-known/openid-configuration` |
+
+2. **Fetch it with HTTP GET** (MUST, <Spec id="oidc-discovery" sec="4.1" anchor="ProviderConfigurationRequest" />). You MUST validate the TLS server certificate (<Spec id="oidc-discovery" sec="7.2" anchor="Impersonation" />).
+
+3. **Check the response.** A successful response is `200 OK` with a JSON object as `application/json` (MUST, <Spec id="oidc-discovery" sec="4.2" anchor="ProviderConfigurationResponse" />).
+
+4. **Compare the `issuer`** (explained in detail in the next section).
+
+</Steps>
+
+The learning implementation writes these steps as follows.
+
+<GoCode file="learn/oidc/discovery.go" region="discover" />
+
+<Aside type="caution" title="The path is attached differently than in OAuth 2.0 metadata">
+For an issuer that has a path, OAuth 2.0 Authorization Server Metadata (<Spec id="rfc8414" />) inserts `/.well-known/...` **before the path** (for example `https://example.com/.well-known/oauth-authorization-server/issuer1`). OpenID Connect Discovery appends it **after the path**. For an issuer with no path, the two are the same, but they differ for multi-tenant OPs (<Spec id="rfc8414" sec="5" />).
+</Aside>
+
+### What the metadata contains
+
+Here is an example response (excerpted from the example in <Spec id="oidc-discovery" sec="4.2" anchor="ProviderConfigurationResponse" />).
+
+```json
+{
+  "issuer": "https://server.example.com",
+  "authorization_endpoint": "https://server.example.com/connect/authorize",
+  "token_endpoint": "https://server.example.com/connect/token",
+  "userinfo_endpoint": "https://server.example.com/connect/userinfo",
+  "jwks_uri": "https://server.example.com/jwks.json",
+  "end_session_endpoint": "https://server.example.com/connect/end_session",
+  "scopes_supported": ["openid", "profile", "email", "address", "phone", "offline_access"],
+  "response_types_supported": ["code", "code id_token", "id_token", "id_token token"],
+  "subject_types_supported": ["public", "pairwise"],
+  "id_token_signing_alg_values_supported": ["RS256", "ES256", "HS256"],
+  "token_endpoint_auth_methods_supported": ["client_secret_basic", "private_key_jwt"],
+  "claims_supported": ["sub", "iss", "auth_time", "acr", "name", "email", "email_verified"]
+}
+```
+
+The main metadata (<Spec id="oidc-discovery" sec="3" anchor="ProviderMetadata" />):
+
+| Metadata | Required | Meaning |
+|---|---|---|
+| `issuer` | Required | The URL the OP asserts is its own issuer identifier |
+| `authorization_endpoint` | Required | Authorization endpoint (`https` required) |
+| `token_endpoint` | Required, except for OPs that support only the Implicit flow | Token endpoint (`https` required) |
+| `userinfo_endpoint` | Recommended | UserInfo endpoint (`https` required) |
+| `jwks_uri` | Required | URL of the OP's public keys (JWK Set) (`https` required) |
+| `registration_endpoint` | Recommended | Endpoint for dynamic client registration |
+| `scopes_supported` | Recommended | Supported scopes. MUST include `openid` |
+| `response_types_supported` | Required | Supported `response_type` values |
+| `subject_types_supported` | Required | `public` / `pairwise` |
+| `id_token_signing_alg_values_supported` | Required | Signing algorithms for ID tokens. MUST include `RS256` |
+| `token_endpoint_auth_methods_supported` | Optional | Client authentication methods. Defaults to `client_secret_basic` when omitted |
+| `claims_supported` | Recommended | Claims the OP may be able to supply |
+
+Metadata defined by other specs also appears. For example, `end_session_endpoint` is defined by RP-Initiated Logout (<Spec id="oidc-rpinitiated" sec="2.1" anchor="OPMetadata" />), and `code_challenge_methods_supported` by <Spec id="rfc8414" sec="2" />.
+
+## Validating the issuer (against impersonation)
+
+The `issuer` in the fetched metadata MUST be **identical** to the issuer identifier used to fetch it (the URL that came before `/.well-known/openid-configuration`). It MUST also be identical to the `iss` of the ID tokens this OP issues. If validation fails, you MUST abort every operation that needs that information, and you MUST NOT use the information that failed validation (<Spec id="oidc-discovery" sec="4.3" anchor="ProviderConfigurationValidation" />).
+
+### Attack scenario: impersonating the OP
+
+<Spec id="oidc-discovery" sec="7.2" anchor="Impersonation" /> describes two attacks.
+
+1. **Man-in-the-middle and DNS hijacking.** If the RP does not validate the TLS certificate when fetching the metadata, an attacker's server can return fake metadata (the attacker's endpoints and keys). The RP then accepts ID tokens signed with the attacker's key, and the attacker can access the accounts of **all existing users who can log in through that OP**.
+2. **Fake metadata that claims the issuer.** The attacker publishes metadata on the attacker's own server with the legitimate OP's issuer identifier in `issuer`, and with the attacker's own endpoints and signing keys. If the RP accepts this, the attacker can issue ID tokens as that OP.
+
+As the countermeasure, the RP MUST validate the TLS certificate, and MUST also confirm that **the issuer identifier used for fetching, the `issuer` in the metadata, and the `iss` of the ID token all match exactly**. In the second attack, the URL of the attacker's server (the URL used for fetching) does not match the `issuer` the metadata claims, so the RP can reject it.
+
+<GoCode file="learn/oidc/discovery_test.go" region="attack-impersonation" />
+
+<Aside type="caution" title="Do not compare after normalizing">
+A difference of only a trailing slash (`https://op.example` versus `https://op.example/`) is also a mismatch. If the issuer you configured disagrees with the `issuer` in the metadata, do not loosen the comparison. Fix your configuration to match the OP's documentation. Go's `go-oidc` also compares for an exact match and returns `*oidc.IssuerMismatchError` on a mismatch. There is also a feature called `InsecureIssuerURLContext` that skips the comparison to work around the out-of-spec behavior of some OPs, but as the name says, it is not safe.
+</Aside>
+
+From metadata that passed validation, you build the ID token validator. The signature algorithm allowlist is limited to those the OP declared that the RP can validate with asymmetric keys. Even if the OP declares `none` or `HS256`, it does not go into the allowlist.
+
+<GoCode file="learn/oidc/discovery.go" region="new-validator" />
+
+## Fetching public keys (jwks_uri)
+
+`jwks_uri` is the URL of the OP's JWK Set (<Spec id="rfc7517" sec="5" />), which contains the keys the RP uses to validate the OP's signatures (<Spec id="oidc-discovery" sec="3" anchor="ProviderMetadata" />).
+
+- It MUST be `https`.
+- If the set contains both signing keys and encryption keys, every key MUST have the `use` parameter.
+- It MUST NOT contain private keys or symmetric keys.
+
+When the OP signs with asymmetric keys, the private key used for signing MUST correspond to a public key published in the JWK Set, and **if the JWK Set has more than one key, the JWS header MUST contain `kid`** (<Spec id="oidc-core" sec="10.1" anchor="Signing" />). The RP uses `kid` as the clue to select the key for validation.
+
+## Key rotation
+
+An OP swaps its signing keys periodically, or when it suspects a leak. <Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> describes the following approach.
+
+- The OP publishes keys in the JWK Set at `jwks_uri` and puts the `kid` of the signing key in the JWS header of each message.
+- The OP adds new keys to the JWK Set periodically and can start signing with a new key whenever it likes. The switch is communicated to RPs through `kid`.
+- When the RP sees an unfamiliar `kid`, it **re-fetches the keys from `jwks_uri`**.
+- The JWK Set SHOULD keep recently retired signing keys for a suitable period to ease the transition.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OP as OP
+    participant J as jwks_uri
+    participant RP as RP
+
+    Note over J: JWK Set = {key-1}
+    OP->>RP: ID token (kid=key-1)
+    RP->>J: First time: fetch and cache
+    Note over OP,J: Add new key key-2<br/>JWK Set = {key-1, key-2}
+    OP->>RP: ID token (kid=key-2)
+    Note over RP: Does not know key-2
+    RP->>J: Re-fetch
+    J-->>RP: {key-1, key-2}
+    Note over RP: Can validate with key-2
+    OP->>RP: ID token issued<br/>before the switch (kid=key-1)
+    Note over RP: key-1 is still there, so it can validate
+    Note over OP,J: Some time later, remove key-1
+```
+
+In the learning implementation, re-fetching by `kid` and caching are left to the [JWT / JOSE learning implementation](https://github.com/kyosu-1/authx/tree/main/learn/jose) (`jose.KeySetCache`), and the OpenID Connect side decides only "where to fetch from".
+
+<GoCode file="learn/oidc/discovery.go" region="remote-keyset" />
+
+The tests confirm that when the OP adds a key and switches signing to it, the RP re-fetches exactly once and can validate.
+
+<GoCode file="learn/oidc/discovery_test.go" region="rotation-test" />
+
+## How to think about caching
+
+Discovery and Core do not say how long to cache metadata or a JWK Set. The following is this site's recommendation.
+
+| Target | Recommendation | Reason |
+|---|---|---|
+| Metadata | Fetch at startup and refresh about once a day. If fetching or `issuer` validation fails, keep using the previous value and raise an alert | Endpoints rarely change. If you query the OP every time you need the metadata, an OP outage becomes a login outage |
+| JWK Set | Cache for a fixed time (for example 1 hour) | Fetching every time is slow and loads the OP |
+| Unknown `kid` | Re-fetch even if a cache exists, but space the attempts out (for example at most once a minute) | To keep up with rotation, and so a flood of random `kid` values does not amplify requests to the OP |
+| Fetch failure | Keep using the previous JWK Set | To avoid being unable to log in during a temporary OP outage |
+| Expiry by time | Re-fetch when the cache expires, even for a `kid` you know | So that you eventually notice when the OP removes a leaked key from the JWK Set |
+
+The last point is easy to overlook. An implementation that "re-fetches only when it sees an unknown `kid`" does not notice when the OP **removes** a key. It keeps accepting tokens signed with the leaked key, using the key left in the cache.
+
+<Aside type="note" title="In the case of go-oidc">
+In Go's `go-oidc` (v3.21.0), `RemoteKeySet` re-fetches from `jwks_uri` when it cannot validate with the cached keys (it coalesces concurrent re-fetches into one). It does not discard the cache as time passes, and it does not limit the interval between re-fetches. The key cache is held per `Provider`, and verifiers created from it share it. If you want to follow key removal quickly, you need some workaround, such as recreating the `Provider` (and verifiers) periodically.
+</Aside>
+
+<Aside type="caution" title="Publish a new key before you start using it">
+If an RP limits its re-fetch interval and the OP starts signing with a key right after adding it to the JWK Set, some RPs will fail validation for a short while. <Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> says only that the OP adds new keys to the JWK Set periodically and can start signing with a new key whenever it likes. This site recommends that the OP add the new key to the JWK Set first, and wait long enough for it to reach RP caches before signing with it (this is a note for those who build OPs).
+</Aside>
+
+## Common mistakes
+
+- **Not checking the `issuer` in the metadata.** You end up using the keys and endpoints of an impersonating OP.
+- **Normalizing the issuer (such as stripping a trailing slash) before comparing.**
+- **Fetching with an HTTP client that has TLS certificate validation turned off.** This is a spot where development settings often slip into production.
+- **Deciding where keys live from the `jku` header of an ID token or from a login-time parameter.** The only place to get keys is the `jwks_uri` of validated metadata.
+- **Fetching metadata or the JWK Set every time you validate an ID token.**
+- **Re-fetching the JWK Set without limit for every unknown `kid`.**
+
+## Summary
+
+- The starting point is the issuer identifier the RP configured. Confirm that the metadata's `issuer` and the ID token's `iss` exactly match it.
+- Fetch the metadata and the JWK Set over TLS and validate the certificate.
+- When you see an unknown `kid`, re-fetch from `jwks_uri`. But limit the interval, and also expire the cache by time.
+
+## What to read next
+
+- [Validating ID tokens](../id-token/): the validation steps using the fetched keys and issuer
+- [Add login with OpenID Connect to a Go web app](../../../guides/client/oidc-login-go/): how to use `go-oidc`'s `NewProvider` and `Verifier`
+- The whole learning implementation: [`learn/oidc`](https://github.com/kyosu-1/authx/tree/main/learn/oidc)

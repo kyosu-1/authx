@@ -1,0 +1,255 @@
+---
+title: Validating ID tokens
+description: What an ID token contains, and in what order and how an RP must validate it. Read the steps of OpenID Connect Core §3.1.3.7 one by one, with attack scenarios and working code. Also covers how nonce, state, and PKCE differ in role.
+sidebar:
+  order: 2
+specs: [oidc-core, rfc9700, rfc7519, rfc7515, rfc8725, rfc6749]
+verified: 2026-12-06
+audience: client
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+An **ID token** is a signed JWT with which the OP tells the RP which user was authenticated, when, and how. When an RP receives an ID token, it MUST validate it **before** trusting its contents (<Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" />).
+
+If you skip even one check, you may accept an ID token addressed to a different app, or one the attacker obtained in a different login attempt. This article walks through the validation steps the spec defines, one at a time, together with what each one prevents.
+
+<Aside type="tip" title="What you will learn">
+- What the claims in an ID token mean
+- The 13 steps of <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> and the strength of each (MUST / SHOULD / MAY)
+- How to generate a `nonce`, and how it differs in role from `state` and PKCE
+- The parts you must not leave entirely to a library
+</Aside>
+
+## What is in an ID token
+
+An ID token is a JWT (<Spec id="rfc7519" />), and it MUST be signed (<Spec id="oidc-core" sec="2" anchor="IDToken" />). Here is an example header and set of claims.
+
+```json
+// Header
+{ "alg": "RS256", "kid": "1e9gdk7" }
+
+// Claims (payload)
+{
+  "iss": "https://server.example.com",
+  "sub": "24400320",
+  "aud": "s6BhdRkqt3",
+  "nonce": "n-0S6_WzA2Mj",
+  "exp": 1311281970,
+  "iat": 1311280970,
+  "auth_time": 1311280969,
+  "acr": "urn:mace:incommon:iap:silver"
+}
+```
+
+| Claim | Required | Meaning |
+|---|---|---|
+| `iss` | Required | Issuer identifier of the OP that issued the token. An `https` URL with no query or fragment. Case sensitive |
+| `sub` | Required | A value that identifies the user within the OP. Never reassigned to another user. At most 255 ASCII characters |
+| `aud` | Required | The audience. MUST contain the RP's `client_id`. A single string or an array of strings |
+| `exp` | Required | Expiration time. The RP MUST NOT accept the token at or after this time |
+| `iat` | Required | Issued-at time |
+| `auth_time` | Conditional | Time the user actually authenticated. Required when you sent `max_age`, among other cases |
+| `nonce` | Conditional | The `nonce` from the authentication request, returned unchanged. Required if the request included one |
+| `acr` | Optional | The authentication context class reference that was satisfied (a category of authentication strength) |
+| `amr` | Optional | The authentication methods used (password, OTP, and so on) |
+| `azp` | Optional | Authorized party. Appears only when you use an extension outside the scope of this spec |
+| `at_hash` | Optional | Hash of the access token (<Spec id="oidc-core" sec="3.1.3.6" anchor="CodeIDToken" />) |
+
+All times are in seconds since 1970-01-01T00:00:00Z. The token may contain claims not listed here (such as `email`), and an RP MUST ignore claims it does not understand.
+
+For the header, an ID token SHOULD NOT use the `jku`, `jwk`, `x5u`, or `x5c` headers, because the key used for validation is conveyed in advance through Discovery or client registration. Also, `alg` MUST NOT be `none`. The one exception is a flow that does not return an ID token from the authorization endpoint, where the client explicitly asked for `none` at registration.
+
+The learning implementation on this site reads the claims into the following struct.
+
+<GoCode file="learn/oidc/idtoken.go" region="claims" />
+
+<Aside type="note" title="exp is not the session length">
+<Spec id="oidc-core" sec="2" anchor="IDToken" /> notes that the expiration time of an ID token has no relation to the length of the authenticated session between the RP and the OP. An ID token is evidence of "the moment of login". The app manages the length of the session after login in its own session.
+</Aside>
+
+## Validation overview
+
+When the RP receives a token response, it follows the OAuth 2.0 rules and validates the ID token with the steps of <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> (MUST, <Spec id="oidc-core" sec="3.1.3.5" anchor="TokenResponseValidation" />). The authorization response (the callback) that comes before it is also validated following the OAuth 2.0 rules, such as checking `state` (MUST, <Spec id="oidc-core" sec="3.1.2.7" anchor="AuthResponseValidation" />).
+
+| Step | What to do | Strength |
+|---|---|---|
+| 1 | Decrypt the token if it is encrypted. Reject it if you negotiated encryption but it is not encrypted | Rejecting is SHOULD |
+| 2 | `iss` exactly matches the OP's issuer identifier | MUST |
+| 3 | `aud` contains your `client_id`. Reject the token if it contains audiences you do not trust | MUST |
+| 4 | If you use an extension that produces `azp`, validate `azp` as that extension specifies | SHOULD |
+| 5 | The validation in step 4 may include checking that `azp` is your `client_id` | MAY |
+| 6 | Validate the signature. If you received the token directly from the token endpoint, TLS server validation may substitute | Signature validation is MUST (the substitute is MAY) |
+| 7 | `alg` is the default `RS256` or the algorithm you specified at registration | SHOULD |
+| 8 | For a MAC such as `HS256`, validate using the `client_secret` as the key | N/A |
+| 9 | The current time is before `exp` | MUST |
+| 10 | You may reject the token if `iat` is too far from the current time | The client decides the tolerance |
+| 11 | If you sent a `nonce`, the token contains the same `nonce` value | MUST (checking for replay is SHOULD) |
+| 12 | If you requested `acr`, check that the value is appropriate | SHOULD |
+| 13 | If you requested `auth_time` (including by sending `max_age`), check it, and ask for re-authentication if too much time has passed | SHOULD |
+
+<Aside type="caution" title="Mind the spec version">
+The handling of `azp` in steps 4 and 5 changed in errata set 2 in December 2023. Earlier versions had a step saying "if `aud` has multiple values, you SHOULD verify that `azp` is present". The current version does not. Be careful when you read older explanatory articles.
+</Aside>
+
+The learning implementation separates the validator's configuration (values decided in advance) from the values sent in the authentication request (values that change with every login attempt).
+
+<GoCode file="learn/oidc/idtoken.go" region="validator" />
+
+The code validates the **signature first**. The numbered steps in the spec list `iss` and others before the signature check, but until you have verified the signature anyone could have written the payload, so you read its contents only after the signature check. Let's go through the code in order.
+
+## Signature and algorithm (steps 1, 6 to 8)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-signature" />
+
+<Steps>
+
+1. **Encrypted ID tokens** (JWE) are not handled in this implementation. A JWS Compact Serialization has three parts separated by `.`, while a JWE has five, so the token is rejected at the parsing stage.
+
+2. **Use only keys the OP has published.** The spec says the client MUST use the keys provided by the issuer. Here the implementation picks the key from the JWK Set fetched from the OP's `jwks_uri`, based on the `kid` in the JWS header (fetching and caching are covered in [Discovery and key rotation](../discovery/)). Even if the token itself says "verify with this key" through a `jku` or `jwk` header, the implementation does not use it.
+
+3. **Decide the algorithm with an allowlist.** `alg` SHOULD be the default `RS256` or the algorithm you specified with `id_token_signed_response_alg` at client registration. The learning implementation accepts only `RS256` when the allowlist is empty. It does not accept `none`, or an `HS256` the validator does not expect, even if the header says so.
+
+</Steps>
+
+<Aside type="note" title="What it means that TLS may replace signature validation">
+In the authorization code flow, the ID token is received directly from the token endpoint over TLS, so the spec says TLS server validation MAY be used in place of signature validation to confirm the issuer. But this is about "the path it was received over". Once you pass the ID token to another place or store it for later, that assumption no longer holds. This site recommends that you **always validate the signature**. Major libraries (such as Go's `go-oidc`) also validate signatures by default.
+</Aside>
+
+Tokens with `alg: none`, the "algorithm confusion attack" that rewrites `alg` to `HS256` so the public key is used as an HMAC key, and the attack that points `jku` at the attacker's key are attacks common to JWTs in general. See [Validating JWTs](../../jose/jwt-validation/) for details. The tests of the learning implementation confirm that all of them are rejected.
+
+## Validating iss (step 2)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-iss" />
+
+The OP's issuer identifier (normally obtained and validated through Discovery) MUST **exactly match** the `iss` claim. You must not normalize before comparing (stripping a trailing slash, lowercasing, and so on). `iss` is a case-sensitive URL, and the issuer's path is part of the identifier (<Spec id="oidc-core" sec="16.15" anchor="IssuerIdentifier" />).
+
+Without this check, an RP that supports several OPs would accept an ID token issued by one OP as if it came from another. A malicious OP can put any `sub` it likes into the ID tokens it issues.
+
+## Validating aud (step 3)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-aud" />
+
+If `aud` does not contain your `client_id`, reject the token (MUST). If `aud` has multiple values and one of them is an **audience you do not trust**, you MUST also reject it.
+
+This is the countermeasure against the "token substitution" explained in [OpenID Connect overview](../overview/). Even if the attacker gets the victim's ID token through the attacker's own app, its `aud` is the `client_id` of the attacker's app, so the legitimate RP does not accept it.
+
+<GoCode file="learn/oidc/idtoken_test.go" region="attack-substitution" />
+
+## Handling azp (steps 4 and 5)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-azp" />
+
+The current version describes `azp` (authorized party, the party to which the ID token was issued) as follows: in practice it appears only when you use an extension outside the scope of this spec, so implementations that do not use such an extension are encouraged not to use `azp` and to ignore it when it does occur (<Spec id="oidc-core" sec="2" anchor="IDToken" />).
+
+If you use an extension and `azp` appears, you SHOULD validate it as that extension specifies, and that validation MAY include checking that `azp` is your `client_id`. The learning implementation performs this check only when you enable `CheckAuthorizedParty`.
+
+## Validating exp (step 9)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-exp" />
+
+The current time MUST be **before** `exp`. A time equal to `exp` is no longer accepted. To allow for clock skew between servers, you MAY allow a small leeway of a few minutes at most (<Spec id="oidc-core" sec="2" anchor="IDToken" />).
+
+`nbf` is not a standard claim of ID tokens, but if a JWT carries `nbf`, you do not accept it before that time (<Spec id="rfc7519" sec="4.1.5" />).
+
+## Validating iat (step 10)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-iat" />
+
+You can use `iat` to reject tokens issued at a time too far from the current time. The spec gives the purpose as limiting the period for which `nonce` values must be stored to prevent replay attacks. The client may decide the tolerance.
+
+## Validating nonce (step 11)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-nonce" />
+
+If you sent a `nonce` in the authentication request, the ID token MUST contain a `nonce` claim with the same value as the one you sent. You SHOULD also check for replay using the `nonce` value (the client decides how).
+
+<Spec id="oidc-core" sec="2" anchor="IDToken" /> also says that if the ID token contains a `nonce`, the client MUST verify that it equals the value sent in the authentication request. The learning implementation also rejects a token that contains a `nonce` when you did not send one.
+
+### What the nonce prevents
+
+The `nonce` ties the ID token to "this login attempt, started in this browser" (<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />).
+
+Take an **authorization code injection** (<Spec id="rfc9700" sec="4.5" />) as an example. The attacker steals the victim's authorization code and injects it into the callback of a login the attacker started in the attacker's own browser. When the RP exchanges that code, the OP returns an ID token containing the `nonce` from the victim's login. The RP compares it with the `nonce` it stored in the attacker's session, so the values differ and the RP can reject it.
+
+<GoCode file="learn/oidc/idtoken_test.go" region="attack-code-injection" />
+
+### How to generate a nonce
+
+A `nonce` MUST have enough entropy that an attacker cannot guess it (<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />).
+
+<GoCode file="learn/oidc/nonce.go" region="nonce" />
+
+<Spec id="oidc-core" sec="15.5.2" anchor="NonceNotes" /> says a `nonce` needs to include per-session state and be unguessable to attackers. As one way to achieve this for Web Server Clients, it describes storing a cryptographically random value in an HttpOnly session cookie and sending a cryptographic hash of it as the `nonce`. This way, you do not need to store the `nonce` on the server. When the ID token comes back, you compare its `nonce` with the hash of the cookie value.
+
+<GoCode file="learn/oidc/nonce.go" region="nonce-hash" />
+
+## Validating acr (step 12)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-acr" />
+
+If you requested an authentication context class, for example with the `acr_values` parameter, you SHOULD check that the returned `acr` is appropriate. The meaning and handling of `acr` values are outside the scope of Core and are agreed between the RP and the OP. Also, an authentication with `acr` of `"0"` SHOULD NOT be used to authorize access to resources of monetary value (<Spec id="oidc-core" sec="2" anchor="IDToken" />).
+
+## Validating auth_time and max_age (step 13)
+
+<GoCode file="learn/oidc/idtoken.go" region="validate-auth-time" />
+
+`max_age` is an authentication request parameter that tells the OP the maximum number of seconds allowed since the user last actively authenticated (<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />). If more time than that has elapsed, the OP MUST attempt to actively re-authenticate the user, and when you use `max_age` the ID token MUST contain `auth_time`. `max_age=0` means the same as `prompt=login` (a request for re-authentication).
+
+The RP SHOULD check `auth_time` and ask for re-authentication if too much time has passed. A typical use is requiring "a recent authentication" before a money transfer or a password change. The RP checks too, in case the OP did not re-authenticate.
+
+## at_hash (optional)
+
+Even in the authorization code flow, if the ID token has `at_hash`, you MAY check that it corresponds to the access token received in the same token response (<Spec id="oidc-core" sec="3.1.3.8" anchor="CodeFlowTokenValidation" />). `at_hash` is the base64url encoding of the left half of the hash of the access token, computed with the same hash function as `alg` (SHA-256 for `RS256`) (<Spec id="oidc-core" sec="3.1.3.6" anchor="CodeIDToken" />). The learning implementation does not handle it, but Go's `go-oidc` has `VerifyAccessToken`.
+
+## How nonce, state, and PKCE relate
+
+All three work by tying a random value to the login attempt and comparing it later, so people often mix them up.
+
+| Mechanism | Where it is compared | What it mainly prevents |
+|---|---|---|
+| `state` | RP (at the callback) | CSRF (injecting the attacker's authorization response into the victim's browser) |
+| PKCE | OP (at token exchange) | Interception and injection of authorization codes. It also prevents CSRF |
+| `nonce` | RP (when validating the ID token) | Authorization code injection and ID token replay. In OpenID Connect it also serves as CSRF protection |
+
+<Spec id="rfc9700" sec="2.1" /> says that in OpenID Connect flows, the `nonce` parameter provides CSRF protection. Furthermore, <Spec id="rfc9700" sec="2.1.1" /> says that, as a way to prevent authorization code injection, OpenID Connect clients that are **confidential clients** (server-side apps that can keep a secret safely) MAY use `nonce` instead of PKCE, with additional care. That "additional care" is in <Spec id="rfc9700" sec="4.5.3.2" />.
+
+- The client MUST validate the `nonce` of the ID token obtained from the token endpoint. This applies even if the client also received an ID token in the authorization response (for example with `response_type=code id_token`).
+- Until that validation succeeds, the client MUST ignore all tokens (the ID token and the access token) and MUST NOT use them for any other purpose.
+
+On the other hand, a `nonce` cannot protect the authorization code of a **public client** (an SPA or a native app). The attacker does not need to inject the stolen code. They can simply send it to the token endpoint directly. A public client MUST use PKCE (<Spec id="rfc9700" sec="2.1.1" />). Both the PKCE value and the `nonce` MUST be transaction-specific and securely bound to the client and user agent that started the login.
+
+<Aside type="tip" title="What this site recommends">
+Use **all three** of `state`, `nonce`, and PKCE, generate them fresh for each login attempt, and store them in the server-side session. Using all three costs you nothing, and you no longer have to worry about whether the OP supports PKCE. For an implementation example, see [Add login with OpenID Connect to a Go web app](../../../guides/client/oidc-login-go/).
+</Aside>
+
+## After validation succeeds
+
+Identify the app's user by the pair `iss` and `sub` from the validated ID token (<Spec id="oidc-core" sec="5.7" anchor="ClaimStability" />). Do not identify the user by `email` or the like. The reasons are explained in [OpenID Connect overview](../overview/).
+
+Then create the app's own session. Do not reuse the ID token itself as the session, and do not use it to access APIs.
+
+## Common mistakes
+
+- **Assuming the library validates everything.** For example, Go's `go-oidc` does not validate `nonce`, `acr`, or `auth_time`. Check the documentation or the source to see what your library validates and what it does not.
+- **Normalizing `iss` before comparing.** Even a difference in a trailing slash means "a different issuer".
+- **Looking only at the first element when `aud` is an array.** Check whether your `client_id` is anywhere in the array and whether there are any untrusted values.
+- **Using a fixed `nonce` per user or for the whole app.** Generate a new one for every login attempt.
+- **Not checking `exp`, or allowing hours of leeway.** Keep the leeway to a few minutes.
+- **Reading the claims and using them in logs or the database before validating the signature.**
+
+## Summary
+
+- The RP MUST validate the ID token. The order signature, `iss`, `aud`, `exp`, `iat`, `nonce`, then (if requested) `acr` and `auth_time` is easy to follow.
+- `iss` must match exactly, and `aud` must contain your `client_id` and no untrusted values.
+- Generate an unguessable `nonce` for each login attempt, store it on the server side, and compare it.
+- `state`, `nonce`, and PKCE protect different things. Using all three is simple and safe.
+
+## What to read next
+
+- [Discovery and key rotation](../discovery/): where the issuer and public keys used for validation come from
+- [Add login with OpenID Connect to a Go web app](../../../guides/client/oidc-login-go/): how to perform this validation with `go-oidc`
+- [Validating JWTs](../../jose/jwt-validation/): validation and attacks common to JWTs
+- The whole learning implementation: [`learn/oidc`](https://github.com/kyosu-1/authx/tree/main/learn/oidc)

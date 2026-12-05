@@ -1,0 +1,297 @@
+---
+title: OpenID Connect overview
+description: OpenID Connect adds a "login" layer on top of OAuth 2.0. Learn what goes wrong when you log users in with an access token alone, and what the ID token, UserInfo, and nonce solve, with spec citations and attack scenarios.
+sidebar:
+  order: 1
+specs: [oidc-core, oidc-discovery, oidc-registration, rfc6749, rfc9700]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+
+**OpenID Connect** (OIDC) is a protocol that adds a layer on top of OAuth 2.0 so an app can securely learn who the user is and when and how they were authenticated. Most logins that use an external account, such as "Sign in with Google" or "Sign in with a Microsoft account", run on OpenID Connect.
+
+The core of it is the **ID token**. An ID token is signed data that says which issuer authenticated which user for which app (<Spec id="oidc-core" sec="2" anchor="IDToken" />). An OAuth 2.0 access token alone cannot give you this information safely.
+
+<Aside type="tip" title="What you will learn">
+- How OAuth 2.0 (authorization) differs from OpenID Connect (authentication)
+- Which attacks work when you log users in with an access token alone
+- The roles of the OP, RP, ID token, UserInfo, the `openid` scope, and the nonce
+- Why you identify users by the pair `iss` and `sub`, and never by email address
+- An overview of Discovery and dynamic client registration
+</Aside>
+
+## How OAuth 2.0 and OpenID Connect differ
+
+OAuth 2.0 is a mechanism for **authorization**: the user delegates to an app the right to call an API. An access token represents the permission "you may call this API within this scope", and the resource server (the API) is the party that receives and validates it. <Spec id="rfc6749" sec="1.4" /> says the access token string is usually **opaque** to the client (the client is not expected to interpret its contents). OAuth 2.0 itself does not define how a client can find out who is logged in right now.
+
+OpenID Connect is a mechanism for **authentication**: confirming who is using the app. The OP (explained below) authenticates the user and returns the result to the app as an ID token. <Spec id="oidc-core" sec="3" anchor="Authentication" /> describes OpenID Connect as performing authentication to log in the End-User or to determine that the End-User is already logged in.
+
+| | Access token (OAuth 2.0) | ID token (OpenID Connect) |
+|---|---|---|
+| What it represents | Permission to call an API | The result of authentication (who was authenticated, when, and how) |
+| Who it is addressed to | The resource server (API) | The client (RP). `aud` contains the `client_id` |
+| Who validates it | The resource server | The client |
+| Format | Not specified (often an opaque string) | Always a signed JWT |
+
+<Aside type="note">
+The difference between authentication and authorization is covered in [Authentication and authorization](../../../basics/authn-authz/), and the big picture of OAuth 2.0 is in [OAuth 2.0 overview](../../oauth/overview/).
+</Aside>
+
+## Why is "login with OAuth" dangerous?
+
+Some developers build a "login" without OpenID Connect, like this:
+
+1. Get an access token with OAuth 2.0.
+2. Call the provider's "my profile" API (such as `/me`) with that token.
+3. Log the user in to the app using the user ID that comes back.
+
+It looks like it works, but an access token gives the app no way to check **which app the token was issued for**. If your design receives tokens from a browser or a mobile app, you cannot notice when someone slips in a token meant for a different app. <Spec id="rfc6749" sec="10.16" /> states, about the Implicit flow, that "this specification does not provide any method for the client to determine what client an access token was issued to." The result of the `/me` API also does not tell you when or how the user authenticated.
+
+### Attack scenario: token substitution
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor V as Victim
+    participant E as Attacker's app<br/>(fortune-telling app)
+    actor A as Attacker
+    participant C as Legitimate app<br/>(photo app)
+    participant P as Provider<br/>(/me API)
+
+    V->>E: "Sign in with the provider" on the fortune-telling app
+    Note over E: Receives the victim's access token<br/>through the legitimate procedure
+    E-->>A: Victim's access token
+    A->>C: Injects the victim's token<br/>into the legitimate app's login handler
+    C->>P: GET /me (victim's token)
+    P-->>C: Victim's user ID
+    Note over C: Logs the attacker in as the victim
+```
+
+The attacker sets up a harmless-looking app (such as a fortune-telling app) that uses the same provider. When the victim logs in to that app, the attacker obtains the victim's access token **through the legitimate procedure**. All the attacker has to do next is inject that token into the legitimate app's login handler. Injection points include the Implicit flow redirect (the token rides in the URL fragment) and an API where "a mobile app sends its access token to the server to log in".
+
+When the legitimate app calls `/me`, the provider returns the victim's information because the token is valid. The legitimate app believes the victim logged in. This is a textbook **confused deputy**: the legitimate app is tricked into using its own authority on behalf of someone else.
+
+### How OpenID Connect prevents this
+
+An ID token is a signed token that contains claims such as `iss`, `sub`, and `aud`, so the RP can detect substitution (<Spec id="oidc-core" sec="16.11" anchor="TokenSubstitution" />).
+
+| ID token element | What it lets you check | Basis |
+|---|---|---|
+| `aud` | Whether the token was issued for you (your `client_id`). An ID token addressed to the fortune-telling app can be rejected | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| `iss` | Whether an OP you trust issued it | <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> |
+| `nonce` | Whether it is the result of a login attempt you started in this browser | <Spec id="oidc-core" sec="2" anchor="IDToken" /> |
+| Signature | Whether it is exactly as the OP issued it, with no tampering | <Spec id="oidc-core" sec="2" anchor="IDToken" /> |
+
+The app validates all of these before logging the user in. [Validating ID tokens](../id-token/) walks through the validation steps one by one.
+
+## Roles and terminology
+
+OpenID Connect renames some OAuth 2.0 terms (<Spec id="oidc-core" sec="1.2" anchor="Terminology" />).
+
+| Term | Meaning | Role in OAuth 2.0 |
+|---|---|---|
+| End-User | The person who logs in | Resource owner |
+| OP (OpenID Provider) | The server that authenticates the user and provides the result to the RP as claims. Examples: Google, Microsoft Entra ID, Keycloak | Authorization server |
+| RP (Relying Party) | The app that relies on the OP's authentication result to log the user in | Client |
+| Claim | A single piece of information asserted about the user or another entity (for example `email`) | N/A |
+| ID token | A JWT that contains claims about an authentication event | N/A |
+| UserInfo endpoint | An API that returns claims about the user when you present an access token | Protected resource |
+| Issuer identifier | An `https` URL that identifies the OP. It contains no query or fragment | N/A |
+| Subject identifier (`sub`) | A value that identifies the user within the OP. It is never reused | N/A |
+
+From the viewpoint of someone building an app, the external service you use for login is the OP, and the app you are building is the RP.
+
+## The overall flow (authorization code flow)
+
+OpenID Connect has three flows. Here we look at the **authorization code flow** (<Spec id="oidc-core" sec="3.1" anchor="CodeFlowAuth" />), which is the one new apps should use (the reasons are in "Three flows" below). It has almost the same shape as the OAuth 2.0 [authorization code flow with PKCE](../../oauth/authorization-code-pkce/). The differences are that you send the `openid` scope and a `nonce`, and that the token response includes an ID token.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Browser
+    participant RP as RP<br/>(app.example)
+    participant OP as OP<br/>(op.example)
+
+    U->>B: Click "Log in"
+    B->>RP: GET /login
+    Note over RP: Generate state, nonce, and code_verifier,<br/>and store them in this browser's session
+    RP-->>B: 302 to the authorization endpoint<br/>(scope=openid, state, nonce, code_challenge)
+    B->>OP: GET /authorize?scope=openid&...
+    OP->>U: Login screen and consent screen
+    U->>OP: Log in and approve
+    OP-->>B: 302 to redirect_uri (code, state)
+    B->>RP: GET /callback?code=...&state=...
+    Note over RP: Validate state
+    RP->>OP: POST /token (code, code_verifier, client authentication)
+    OP-->>RP: ID token + access token
+    Note over RP: Validate the ID token<br/>(signature, iss, aud, exp, nonce ...)
+    RP->>OP: GET /userinfo (access token)
+    OP-->>RP: Claims (sub, name, email ...)
+    Note over RP: Identify the user by (iss, sub)<br/>and create the app's session
+    RP-->>B: Login complete
+```
+
+<Spec id="oidc-core" sec="3.1" anchor="CodeFlowAuth" /> lists the advantages of the authorization code flow. All tokens are returned from the token endpoint, so they are not exposed to the browser (or to a malicious app that can access the browser), and the OP can authenticate the client before handing out tokens.
+
+### The openid scope
+
+An authentication request is an OAuth 2.0 authorization request plus OpenID Connect parameters (<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />).
+
+```http
+GET /authorize?response_type=code
+  &client_id=s6BhdRkqt3
+  &redirect_uri=https%3A%2F%2Fapp.example%2Fcallback
+  &scope=openid%20profile%20email
+  &state=af0ifjsldkj
+  &nonce=n-0S6_WzA2Mj
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256 HTTP/1.1
+Host: op.example
+```
+
+`scope` MUST contain `openid`. If `openid` is absent, the behavior is entirely unspecified. In other words, a request without `openid` is not an OpenID Connect request. `profile`, `email`, `address`, and `phone` are scopes that request the corresponding claims (<Spec id="oidc-core" sec="5.4" anchor="ScopeClaims" />).
+
+The `nonce` ties the ID token to this login attempt. In the authorization code flow it is OPTIONAL, but this site recommends always sending it. [Validating ID tokens](../id-token/) explains why.
+
+### The ID token
+
+The token response always includes `id_token` in addition to the OAuth 2.0 parameters (<Spec id="oidc-core" sec="3.1.3.3" anchor="TokenResponse" />). An ID token is a JWT. When you decode it, you find claims like these (the example from <Spec id="oidc-core" sec="2" anchor="IDToken" />).
+
+```json
+{
+  "iss": "https://server.example.com",
+  "sub": "24400320",
+  "aud": "s6BhdRkqt3",
+  "nonce": "n-0S6_WzA2Mj",
+  "exp": 1311281970,
+  "iat": 1311280970,
+  "auth_time": 1311280969,
+  "acr": "urn:mace:incommon:iap:silver"
+}
+```
+
+`iss` (issuer), `sub` (user), `aud` (audience), `exp` (expiration time), and `iat` (issued-at time) are required claims. The RP MUST validate the ID token (<Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" />).
+
+### The UserInfo endpoint
+
+The UserInfo endpoint is an API that returns the user's claims as JSON when you present an access token (a Bearer token) (<Spec id="oidc-core" sec="5.3" anchor="UserInfo" />).
+
+```http
+GET /userinfo HTTP/1.1
+Host: op.example
+Authorization: Bearer SlAV32hkKG
+```
+
+```json
+{
+  "sub": "248289761001",
+  "name": "Jane Doe",
+  "email": "janedoe@example.com",
+  "picture": "http://example.com/janedoe/me.jpg"
+}
+```
+
+When an access token is issued, as in the authorization code flow, the claims you requested with the `profile` and `email` scopes are returned from the UserInfo endpoint (<Spec id="oidc-core" sec="5.4" anchor="ScopeClaims" />). In practice, many OPs also put them in the ID token.
+
+<Aside type="caution" title="Always compare the sub in UserInfo">
+The `sub` in the UserInfo response MUST be verified to exactly match the `sub` in the ID token, and if it does not match, you MUST NOT use the values in the response (<Spec id="oidc-core" sec="5.3.2" anchor="UserInfoResponse" />). The spec gives the reason: because of token substitution attacks, the UserInfo response is not necessarily about the user in the ID token. An implementation that logs users in just by calling UserInfo has the same problem as the "login with OAuth" design described above.
+</Aside>
+
+## Three flows
+
+The flow is determined by the `response_type` of the authentication request (<Spec id="oidc-core" sec="3" anchor="Authentication" />).
+
+| Flow | `response_type` | Where tokens are returned | Tokens not exposed to the browser | Client authentication |
+|---|---|---|---|---|
+| Authorization code flow | `code` | All from the token endpoint | Yes | Possible |
+| Implicit flow | `id_token` / `id_token token` | All from the authorization endpoint (URL fragment) | No | Not possible |
+| Hybrid flow | `code id_token` and others | Both | No | Possible |
+
+(This table summarizes the one in <Spec id="oidc-core" sec="3" anchor="Authentication" />. The table itself is not normative. It is there as a guide to choosing a flow.)
+
+**Use the authorization code flow (with PKCE) for new apps.** Core 1.0 was finalized in 2014, and it says the Implicit flow can suit public clients such as apps that run in a browser (<Spec id="oidc-core" sec="15.4" anchor="RPMTI" />). The later <Spec id="rfc9700" sec="2.1.2" /> says that response types that issue an access token in the authorization response (including `id_token token`) SHOULD NOT be used unless countermeasures against token injection and leakage are in place. It also says public clients (SPAs and native apps that cannot hold a secret) MUST use PKCE with the authorization code flow (<Spec id="rfc9700" sec="2.1.1" />).
+
+The Hybrid flow is for special cases, such as wanting to receive the ID token early in the authorization response. This site does not cover it.
+
+## Standard claims
+
+OpenID Connect defines standard claims that describe user attributes (<Spec id="oidc-core" sec="5.1" anchor="StandardClaims" />). The main ones are listed here.
+
+| Claim | Type | Meaning |
+|---|---|---|
+| `sub` | string | The user's identifier at the OP |
+| `name` | string | Full name for display |
+| `given_name` / `family_name` | string | Given name / family name |
+| `preferred_username` | string | The short name the user wants to be called by at the RP (for example `j.doe`). You MUST NOT rely on it being unique |
+| `email` | string | The user's preferred email address. You MUST NOT rely on it being unique |
+| `email_verified` | boolean | Whether the OP took steps to verify, at the time of verification, that the address is under the user's control. How it verifies depends on the OP's trust framework or contract |
+| `picture` | string | URL of the profile picture |
+| `locale` | string | Language and region (for example `ja-JP`) |
+| `phone_number` / `phone_number_verified` | string / boolean | Phone number and whether it has been verified |
+| `updated_at` | number | Time the information was last updated |
+
+An OP may decline to return a requested claim, and that is not an error (<Spec id="oidc-core" sec="5.3.2" anchor="UserInfoResponse" />).
+
+## Identify users by (iss, sub)
+
+When you link a logged-in user to an account in your app, the only valid key is **the pair `iss` and `sub`**. <Spec id="oidc-core" sec="5.7" anchor="ClaimStability" /> says the following.
+
+- `sub` is unique within the issuer and is never reassigned to another user. So only the pair of `iss` and `sub` is guaranteed to be a unique identifier for the user.
+- No other claim is guaranteed to stay the same over time or to be free of duplicates across users. For example, an issuer MAY use the same email address for different users at different times, and a user's email address MAY change.
+- Therefore, `email`, `phone_number`, `preferred_username`, `name`, and similar claims MUST NOT be used as a unique identifier for the user. This holds whether you got them from the ID token or from UserInfo.
+
+You need `iss` as well as `sub` because `sub` is only unique "within that OP". A different OP may well assign the same `sub` to a different person. The path of the issuer is also part of the issuer identifier, so `sub` "1234" at `https://example.com` and `sub` "1234" at `https://example.com/sales` are different users (<Spec id="oidc-core" sec="16.15" anchor="IssuerIdentifier" />).
+
+### Attack scenario: linking accounts by email address
+
+Suppose an app supports both "Sign in with Google" and "Sign in with another OP", and logs users in to **the same account when the email addresses match**.
+
+1. The attacker creates an account at an OP that does not verify email ownership (or that lets users set their email freely), claiming the victim's address `victim@example.com`.
+2. The attacker logs in to the app through that OP. The `email` in the ID token is `victim@example.com`.
+3. The app looks up the existing account by email address and logs the attacker in to the victim's account.
+
+Even when `email_verified` is `true`, you cannot relax. What counts as "verified" depends on each OP's trust framework or contract (<Spec id="oidc-core" sec="5.1" anchor="StandardClaims" />). Even if you use only one OP, when an organization reassigns a former employee's email address to a new person, the new person can get into the previous owner's account.
+
+<Aside type="tip" title="What this site recommends">
+- Give your user table `(issuer, subject)` columns and a UNIQUE constraint on the pair.
+- Store `email` and `name` as attributes for display and contact, and feel free to update them at every login.
+- Link another OP to an existing account (account linking) only when the user does it explicitly **while already logged in**.
+</Aside>
+
+Some OPs use **pairwise** subject identifiers, which return a different `sub` for each RP (<Spec id="oidc-core" sec="8" anchor="SubjectIDTypes" />). The point is to stop RPs from correlating a user's activity with each other. Do not assume the same user has the same `sub` across your own multiple apps.
+
+## Discovery and dynamic client registration
+
+To use an OP, an RP needs to know where the authorization endpoint, the token endpoint, and the public keys are.
+
+With **Discovery** (<Spec id="oidc-discovery" />), the OP publishes its own configuration (metadata) as JSON at the URL made by appending `/.well-known/openid-configuration` to the issuer identifier (<Spec id="oidc-discovery" sec="4" anchor="ProviderConfig" />). If you configure only the issuer identifier, the RP can fetch the endpoints and the location of the public keys (`jwks_uri`) automatically. However, you must check that the `issuer` in the fetched metadata exactly matches the issuer identifier you configured. [Discovery and key rotation](../discovery/) explains this in detail.
+
+There is also a mechanism to find the OP itself from something like an email address (Issuer Discovery using WebFinger), but it is OPTIONAL (<Spec id="oidc-discovery" sec="2" anchor="IssuerDiscovery" />). An app that uses a fixed OP, like "Sign in with Google", does not use it.
+
+**Dynamic client registration** (<Spec id="oidc-registration" />) is a mechanism where the RP sends its own metadata (such as redirect URIs) to the OP's registration endpoint and receives a `client_id` (<Spec id="oidc-registration" sec="3" anchor="ClientRegistration" />). Most apps register ahead of time in the OP's admin console (static registration), so you will rarely need it.
+
+## Common mistakes
+
+- **Identifying the user from the access token or the `/me` API result.** Validate the ID token and get `iss` and `sub` from it.
+- **Using the ID token to access an API.** The `aud` of an ID token is the RP (`client_id`), not an API. To call an API, use an access token.
+- **Not validating the `nonce`.** Your library may not do it for you. For example, Go's `go-oidc` does not ([Add login with OpenID Connect to a Go web app](../../../guides/client/oidc-login-go/)).
+- **Identifying or merging accounts by email address.** As explained above, this leads to account takeover.
+- **Not checking the `issuer` in metadata fetched by Discovery.** You end up trusting the keys of an impersonating OP.
+- **Not comparing the `sub` in UserInfo with the `sub` in the ID token.**
+
+## Summary
+
+- OAuth 2.0 is authorization and OpenID Connect is authentication. An access token does not safely tell you who logged in to which app.
+- OpenID Connect conveys the authentication result in a signed ID token addressed to the RP. Validating `aud`, `iss`, `nonce`, and the signature prevents token substitution.
+- A new app uses the authorization code flow (with PKCE), includes `openid` in `scope`, and sends a `nonce`.
+- Identify users by `(iss, sub)`. Never use an email address as an identifier.
+
+## What to read next
+
+- [Validating ID tokens](../id-token/): the validation steps one by one, with attack scenarios and code
+- [Discovery and key rotation](../discovery/): fetching metadata, validating the issuer, and keeping up with public key updates
+- [Add login with OpenID Connect to a Go web app](../../../guides/client/oidc-login-go/): implementation steps using `go-oidc`
