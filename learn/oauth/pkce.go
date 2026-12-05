@@ -29,14 +29,13 @@ func NewCodeVerifier() (string, error) {
 
 // #region challenge
 // S256Challenge は code_verifier から code_challenge を計算する（RFC 7636 §4.2）。
+// en: S256Challenge computes the code_challenge from the code_verifier (RFC 7636 §4.2).
 //
 //	code_challenge = BASE64URL-ENCODE(SHA256(ASCII(code_verifier)))
 //
 // クライアントは S256 を使える限り S256 を使わなければならない（MUST）。
 // "plain" は認可リクエストを盗み見られると verifier がそのまま漏れるので使わない
 // （RFC 9700 §2.1.1）。
-// en: S256Challenge computes the code_challenge from the code_verifier (RFC 7636 §4.2).
-// en:
 // en: A client MUST use S256 whenever it can.
 // en: "plain" leaks the verifier as is if the authorization request is observed, so do not use it
 // en: (RFC 9700 §2.1.1).

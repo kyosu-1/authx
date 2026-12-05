@@ -14,17 +14,17 @@ authx explains the **design and protocols** of authentication and authorization.
 
 | Reader | Example | Where to read |
 |---|---|---|
-| **Using side** (app developers) | Adding "Sign in with Google" to your app, validating access tokens in an API, adopting passkeys | Using-side guides, then protocol explanations |
-| **Building side** (designers of authorization servers and IdPs) | Designing and operating your own authentication platform | Protocol explanations, then building-side guides (added over time) |
+| **App developers** (the using side) | Adding "Sign in with Google" to your app, validating access tokens in an API, adopting passkeys | Guides for app developers, then Protocols |
+| **Server builders** (designers of authorization servers and IdPs) | Designing and operating your own authentication platform | Protocols, then Guides for server builders (added over time) |
 
 You do not need to have read the specs. Spec terms are explained where they first appear.
 
 ## Site structure
 
 - **Basics**: the underlying ideas, such as authentication versus authorization, and sessions and tokens
-- **Protocol explanations**: what each spec defines and what it protects against. App developers and server builders both rely on these
-- **Using-side guides**: what to implement and in what order, with Go code examples
-- **Building-side guides**: design decisions for authorization servers and IdPs (added over time)
+- **Protocols**: what each spec defines and what it protects against. App developers and server builders both rely on these
+- **Guides for app developers**: what to implement and in what order, with Go code examples
+- **Guides for server builders**: design decisions for authorization servers and IdPs (added over time)
 - **Reference implementation**: how the Go code in the repository is organized and how to run it
 - **Spec reference**: the list of specs this site refers to
 

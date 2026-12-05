@@ -2,13 +2,14 @@
 	"authx.pageMeta.audience": "Audience",
 	"authx.pageMeta.specs": "Specifications",
 	"authx.pageMeta.verified": "Checked against specs",
-	"authx.audience.client": "Consumers (app developers)",
-	"authx.audience.server": "Builders (authorization server / IdP designers)",
-	"authx.audience.both": "Both consumers and builders",
+	"authx.audience.client": "App developers",
+	"authx.audience.server": "Server builders (authorization server / IdP designers)",
+	"authx.audience.both": "App developers and server builders",
 	"authx.specTable.spec": "Spec",
 	"authx.specTable.title": "Title",
 	"authx.specTable.org": "Organization",
 	"authx.specTable.status": "Status",
+	"authx.specTable.group.webauthn": "WebAuthn / FIDO2 / CBOR / COSE",
 	"authx.specTable.other": "Other",
 	"authx.status.standard": "Proposed Standard / Internet Standard",
 	"authx.status.bcp": "Best Current Practice",
@@ -16,5 +17,8 @@
 	"authx.status.draft": "In progress (Internet-Draft)",
 	"authx.status.final": "Final",
 	"authx.status.recommendation": "W3C Recommendation",
-	"authx.goCode.viewOnGitHub": "View the full source on GitHub ↗"
+	"authx.goCode.viewOnGitHub": "View the full source on GitHub ↗",
+	"expressiveCode.copyButtonCopied": "Copied!",
+	"expressiveCode.copyButtonTooltip": "Copy to clipboard",
+	"expressiveCode.terminalWindowFallbackTitle": "Terminal window"
 }

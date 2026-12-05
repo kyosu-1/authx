@@ -31,6 +31,7 @@ export const collections = {
 				'authx.specTable.title': z.string(),
 				'authx.specTable.org': z.string(),
 				'authx.specTable.status': z.string(),
+				'authx.specTable.group.webauthn': z.string(),
 				'authx.specTable.other': z.string(),
 				'authx.status.standard': z.string(),
 				'authx.status.bcp': z.string(),

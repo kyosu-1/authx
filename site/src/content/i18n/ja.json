@@ -9,6 +9,7 @@
 	"authx.specTable.title": "名称",
 	"authx.specTable.org": "策定",
 	"authx.specTable.status": "ステータス",
+	"authx.specTable.group.webauthn": "WebAuthn・FIDO2・CBOR/COSE",
 	"authx.specTable.other": "その他",
 	"authx.status.standard": "Proposed Standard / Internet Standard",
 	"authx.status.bcp": "Best Current Practice",

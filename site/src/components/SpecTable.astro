@@ -6,7 +6,7 @@ const groups: { key: SpecEntry['group']; label: string }[] = [
 	{ key: 'oauth', label: 'OAuth 2.0' },
 	{ key: 'oidc', label: 'OpenID Connect' },
 	{ key: 'jose', label: 'JWT / JOSE' },
-	{ key: 'webauthn', label: 'WebAuthn・FIDO2・CBOR/COSE' },
+	{ key: 'webauthn', label: Astro.locals.t('authx.specTable.group.webauthn') },
 	{ key: 'other', label: Astro.locals.t('authx.specTable.other') },
 ];
 const entries = Object.entries(specs as Record<string, SpecEntry>);
