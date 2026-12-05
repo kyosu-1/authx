@@ -20,7 +20,7 @@ import (
 // 署名アルゴリズムは ES256 だけに絞っている。実際のアプリでは検証済みの JOSE ライブラリを使う。
 // en: A learning implementation of the client authentication JWT (private_key_jwt).
 // en: Specs: RFC 7521 §4.2, RFC 7523 §2.2 / §3, RFC 10070 §4, OpenID Connect Core 1.0 §9.
-// en: The signing algorithm is limited to ES256 only. Real applications should use a vetted JOSE library.
+// en: The signing algorithm is limited to ES256 only. Real applications use a vetted JOSE library.
 
 // ClientAssertionType は client_assertion_type パラメータの値（RFC 7523 §2.2）。
 // en: ClientAssertionType is the value of the client_assertion_type parameter (RFC 7523 §2.2).

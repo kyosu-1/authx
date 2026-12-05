@@ -58,8 +58,8 @@ func TestAlgorithmConfusionWithRealHMAC(t *testing.T) {
 // 検証側は手元の JWK Set の kid と文字列として比較するだけにし、
 // SQL やファイルパスの組み立てには使わない。
 // en: kid is only a hint for finding a key, and an attacker can write anything in it (RFC 8725 §3.10).
-// en: The verifier should only compare it, as a string, with the kid in its own JWK Set,
-// en: and never use it to build SQL or file paths.
+// en: The verifier only compares it, as a string, with the kid in its own JWK Set,
+// en: and does not use it to build SQL or file paths.
 func TestKidIsOnlyComparedAsString(t *testing.T) {
 	for _, kid := range []string{
 		`' OR '1'='1`,         // SQL インジェクションを狙う // en: aims at SQL injection
