@@ -1,0 +1,328 @@
+---
+title: Client types and client authentication
+description: The difference between confidential and public clients, client authentication methods (client_secret_basic / post, private_key_jwt and the aud change in RFC 10070, mTLS), and the design of native apps (RFC 8252) and browser-based apps (RFC 10017 - BFF, token-mediating backend, browser-based client), with the spec behind each point.
+sidebar:
+  order: 4
+specs: [rfc6749, rfc9700, rfc7591, rfc8414, rfc7521, rfc7523, rfc10070, rfc8705, rfc8252, rfc10017, oidc-core, oauth-2.1-17]
+verified: 2026-12-06
+audience: both
+---
+
+import { Aside, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+The first thing to decide in an OAuth design is whether the client can keep a secret. An app that runs inside a server can. A mobile app distributed to users' devices, or a SPA whose source code is delivered to the browser, cannot. This difference drives which authentication methods you can use, which countermeasures you need, and which architecture you pick.
+
+This article starts with the client types in <Spec id="rfc6749" sec="2.1" />, then covers client authentication methods, the guidance for native apps (<Spec id="rfc8252" />), and the guidance for browser-based apps (<Spec id="rfc10017" />).
+
+<Aside type="tip" title="What you will learn">
+- The difference between confidential and public clients, and what changes because of it
+- Client authentication methods (`client_secret_basic` / `client_secret_post` / `private_key_jwt` / mTLS) and how to choose
+- Why the `aud` of a `private_key_jwt` must be the issuer identifier (RFC 10070)
+- How a native app sends an authorization request, and the three redirect URI options
+- The three architectures for browser-based apps (BFF, token-mediating backend, browser-based client) and which one RFC 10017 recommends
+</Aside>
+
+## Confidential clients and public clients
+
+<Spec id="rfc6749" sec="2.1" /> divides clients into two types by whether they can authenticate securely to the authorization server (whether they can keep their client credentials confidential).
+
+| Type | Definition | Examples |
+| --- | --- | --- |
+| **confidential client** | Can keep its credentials confidential, or can authenticate securely by other means | A web app running on a server, a backend service |
+| **public client** | Cannot keep its credentials confidential and cannot authenticate securely by other means | A native app (mobile or desktop), a SPA running in the browser |
+
+The point is that the type depends not on whether a secret was **issued** but on whether it can be **protected**. A secret embedded in a mobile app binary can be extracted by anyone who analyzes the app. This is why <Spec id="rfc6749" sec="2.1" /> treats a native app as a public client, assuming that any client authentication credentials included in the app can be extracted.
+
+A few rules are worth knowing.
+
+- The authorization server SHOULD NOT make assumptions about the client type (<Spec id="rfc6749" sec="2.1" />). The type is decided at registration.
+- A client made of components with different characteristics, such as a server-side part and a browser-side part, SHOULD be registered as separate clients per component, unless the authorization server has a special mechanism for this (<Spec id="rfc6749" sec="2.1" />).
+- The authorization server MAY establish a client authentication method with a public client, but **MUST NOT rely on it to identify the client** (<Spec id="rfc6749" sec="2.3" />).
+
+<Aside type="note" title="Changed definition in OAuth 2.1">
+In <Spec id="oauth-2.1-17" sec="2.1" />, which is still being drafted, the definition changes: a client that **has** credentials is confidential, and a client without them is public. On top of that, a client that holds credentials MUST take measures to prevent their leakage and abuse. The idea is the same: credentials that cannot be protected are not treated as credentials. OAuth 2.1 is still an Internet-Draft.
+</Aside>
+
+### What changes with the type
+
+| | confidential client | public client |
+| --- | --- | --- |
+| Client authentication at the token endpoint | Yes | No (it only sends `client_id`) |
+| PKCE | RECOMMENDED | MUST |
+| Refresh token protection | Protected by client authentication | The authorization server MUST detect reuse, by rotation or sender-constraining |
+| Client credentials grant | Can be used | Cannot be used (it cannot authenticate) |
+
+The PKCE requirement comes from <Spec id="rfc9700" sec="2.1.1" />, and the refresh token handling comes from <Spec id="rfc9700" sec="4.14.2" />. Refresh tokens are covered in detail in "[Access tokens and refresh tokens](../tokens/)". Only a confidential client can use the client credentials grant (<Spec id="rfc6749" sec="4.4" />).
+
+## Client authentication methods
+
+A confidential client proves its identity in the request to the token endpoint. <Spec id="rfc6749" sec="2.3" /> says the authorization server MAY accept any authentication method that meets its security requirements, and several methods are used in practice. The method names are identifiers used in dynamic client registration (<Spec id="rfc7591" sec="2" />) and in authorization server metadata (`token_endpoint_auth_methods_supported` in <Spec id="rfc8414" sec="2" />).
+
+| Method (identifier) | What the client sends | Defined in | Secret the authorization server holds |
+| --- | --- | --- | --- |
+| `none` | Only `client_id` (public client) | <Spec id="rfc7591" sec="2" /> | None |
+| `client_secret_basic` | ID and secret in the `Authorization: Basic` header | <Spec id="rfc6749" sec="2.3.1" /> | Shared secret |
+| `client_secret_post` | `client_id` and `client_secret` in the form | <Spec id="rfc6749" sec="2.3.1" /> | Shared secret |
+| `client_secret_jwt` | A JWT signed with HMAC using the shared secret | <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> | Shared secret |
+| `private_key_jwt` | A JWT signed with a private key | <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" />, <Spec id="rfc7523" sec="2.2" />, <Spec id="rfc10070" /> | None (public key only) |
+| `tls_client_auth` | A TLS client certificate (issued by a CA) | <Spec id="rfc8705" sec="2.1" /> | None |
+| `self_signed_tls_client_auth` | A TLS client certificate (self-signed) | <Spec id="rfc8705" sec="2.2" /> | None |
+
+<Spec id="rfc9700" sec="2.5" /> says that if issuing and protecting client credentials is workable, the authorization server SHOULD enforce client authentication, and it **RECOMMENDS methods based on asymmetric cryptography (mTLS and `private_key_jwt`)**. The reason is that the authorization server no longer has to store shared secrets, which makes the setup more resistant to key leakage.
+
+A client MUST NOT use more than one authentication method in a single request (<Spec id="rfc6749" sec="2.3" />). For example, sending both a Basic header and a `client_secret` form parameter is wrong.
+
+### client_secret_basic and client_secret_post
+
+The most widely used methods are the two that send a shared secret. RFC 6749 and OAuth 2.1 reverse which one is the default.
+
+| | RFC 6749 §2.3.1 | OAuth 2.1 draft-17 §2.4.1 |
+| --- | --- | --- |
+| Basic authentication (`client_secret_basic`) | The authorization server MUST support it | The authorization server MAY support it |
+| In the form (`client_secret_post`) | NOT RECOMMENDED. Limit it to clients that cannot use Basic (SHOULD) | The authorization server MUST support it |
+
+OAuth 2.1 changed course because of the **encoding procedure** for Basic authentication. In <Spec id="rfc6749" sec="2.3.1" />, you first encode the client ID and secret with `application/x-www-form-urlencoded` and then put them into the Basic format. Many implementations skip this step or encode only some characters, and this has repeatedly caused interoperability problems (<Spec id="oauth-2.1-17" sec="2.4.1" />). If the secret contains symbols such as `:` or `+`, authentication fails here.
+
+<Aside type="caution" title="How to choose in practice">
+You choose between them not by the spec's preference but by **the method registered with the authorization server**. Check `token_endpoint_auth_methods_supported` in the metadata and configure the method explicitly to match what you specified at client registration. The default when you omit the method in dynamic client registration is `client_secret_basic` (<Spec id="rfc7591" sec="2" />). With either method, the secret MUST NOT be included in the URL (<Spec id="rfc6749" sec="2.3.1" />).
+</Aside>
+
+### private_key_jwt: authenticating with a JWT signed by a private key
+
+With `private_key_jwt`, the client holds a private key and registers only the public key with the authorization server. For each token request, it creates and signs a short-lived JWT and sends it in the form (<Spec id="rfc7521" sec="4.2" />, <Spec id="rfc7523" sec="2.2" />).
+
+```http
+POST /token.oauth2 HTTP/1.1
+Host: authz.example.net
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code&
+code=n0esc3NRze7LTCu7iYzS6a5acc3f0ogp4&
+client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer&
+client_assertion=eyJ0eXAiOiJjbGllbnQtYXV0aGVudGljYXRpb24rand0Ii...
+```
+
+(Based on the example in <Spec id="rfc10070" sec="4.1" />. Line breaks are added for display.)
+
+The JWT contains the following.
+
+| Where | Value | Basis |
+| --- | --- | --- |
+| Header `typ` | SHOULD be `client-authentication+jwt` | <Spec id="rfc10070" sec="4" /> |
+| `iss` | `client_id` | <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> |
+| `sub` | `client_id` (MUST) | <Spec id="rfc7523" sec="3" /> |
+| `aud` | **Only the authorization server's issuer identifier** (MUST) | <Spec id="rfc10070" sec="4" /> |
+| `exp` | Expiration time (MUST) | <Spec id="rfc7523" sec="3" /> |
+| `jti` | A unique ID. Optional (MAY) in RFC 7523, but required for `private_key_jwt` in OIDC Core | <Spec id="rfc7523" sec="3" />, <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> |
+
+The `client_id` parameter can be omitted. If you include it, it MUST be the same client the JWT identifies (<Spec id="rfc7521" sec="4.2" />).
+
+<GoCode file="learn/oauth/clientauth.go" region="client-assertion" />
+
+#### RFC 10070 changed the `aud` rule
+
+The handling of `aud` was updated by <Spec id="rfc10070" /> in November 2026. Many older articles and libraries still follow the old rule, so be careful.
+
+- Under the earlier <Spec id="rfc7523" sec="3" />, `aud` only had to identify the authorization server, and **the token endpoint URL MAY be used**. <Spec id="oidc-core" sec="9" anchor="ClientAuthentication" /> went further and said `aud` SHOULD be the token endpoint URL.
+- <Spec id="rfc10070" sec="4" /> replaces this. In a client authentication JWT, `aud` MUST contain **the authorization server's issuer identifier as the sole value**, and the **token endpoint URL MUST NOT be used**. The authorization server MUST reject a JWT that does not contain its issuer identifier as the sole value.
+
+The change was prompted by a vulnerability found in a security analysis of OpenID Federation, one that exploits the ambiguity of the `aud` value (<Spec id="rfc10070" sec="1" />). Of the authorization server metadata, the only value the client verifies at retrieval time is `issuer` (<Spec id="rfc8414" sec="3.3" />). The values of the other endpoints cannot be verified directly, and if a JWT that uses one of them as `aud` is **sent to a different endpoint**, it opens the way for an attack. For example, an attacker's authorization server can write **the legitimate authorization server's token endpoint URL** as the token endpoint in its own metadata. The client may then send a JWT with that URL as `aud` to a different endpoint controlled by the attacker. The attacker can use that JWT at the legitimate authorization server to impersonate the client. If you fix `aud` to the verified issuer identifier only, this attack does not work.
+
+<GoCode file="learn/oauth/clientauth_test.go" region="audience-test" />
+
+Implement the authorization server's verification with the same rule. Check `typ` if it is present, but rejecting a JWT because `typ` is missing is **NOT RECOMMENDED** (<Spec id="rfc10070" sec="4" />). `typ` is only a marker that the client follows the new rules. What prevents the attack is the stricter `aud`.
+
+<GoCode file="learn/oauth/clientauth.go" region="verify-assertion" />
+
+<Aside type="caution" title="Order of migration">
+According to <Spec id="rfc10070" sec="6" />, a client that follows the new rules can interoperate with both old and new authorization servers, but an old client may fail to interoperate with an authorization server that strictly enforces the new rules. When you migrate, update **the clients first** (or at the same time as the authorization server).
+</Aside>
+
+### Client authentication with mTLS
+
+<Spec id="rfc8705" /> defines methods that authenticate the client with a TLS client certificate. There are two: matching on the subject of a CA-issued certificate (`tls_client_auth`, <Spec id="rfc8705" sec="2.1" />), and matching against a registered self-signed certificate (`self_signed_tls_client_auth`, <Spec id="rfc8705" sec="2.2" />). In both cases, the client MUST send the `client_id` parameter (<Spec id="rfc8705" sec="2" />). With `client_id`, the authorization server can identify the client without relying on the certificate contents, and can compare the presented certificate against that client's registration.
+
+mTLS is used not only for authentication but also to bind issued access tokens to the certificate (certificate-bound tokens, <Spec id="rfc8705" sec="3" />). This is covered in "[Sender-constrained tokens](../tokens/#sender-constrained-tokens-tokens-that-are-useless-when-stolen)".
+
+## Native apps (RFC 8252)
+
+Mobile and desktop apps are public clients. <Spec id="rfc8252" /> defines best practices for using OAuth in native apps.
+
+### Open the authorization request in an external browser
+
+A native app MUST make the authorization request through an **external user agent** (usually a browser) (<Spec id="rfc8252" sec="5" />). It MUST NOT embed a WebView in the app to show the login screen (an embedded user agent) (<Spec id="rfc8252" sec="8.12" />).
+
+Embedding is prohibited because **the host app can freely manipulate the contents of the WebView**. The app can record everything typed into the login form and steal the username and password. It can also submit the form on its own to skip the consent screen, or copy the session cookies (<Spec id="rfc8252" sec="8.12" />). OAuth exists so that clients never handle passwords, and an embedded WebView breaks that premise.
+
+On the other hand, the **in-app browser tabs** provided by the OS (`ASWebAuthenticationSession` on iOS, Custom Tabs on Android, and so on) count as an external browser, and for usability reasons they are RECOMMENDED where the platform supports them (<Spec id="rfc8252" sec="6" />). The app cannot read the contents of the tab, and the browser's login state is shared.
+
+A native app, being a public client, MUST implement PKCE, and the authorization server MUST support it (<Spec id="rfc8252" sec="6" />).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant App as Native app
+    participant B as Browser<br/>(in-app browser tab)
+    participant AS as Authorization server
+
+    App->>App: Create code_verifier and state
+    App->>B: Open the authorization request URL<br/>(code_challenge, redirect_uri)
+    B->>AS: Authorization request
+    AS->>U: Login and consent screen (in the browser)
+    U->>AS: Log in and approve
+    AS-->>B: Redirect to redirect_uri (code, state)
+    B-->>App: The OS hands the redirect to the app
+    App->>AS: Token request<br/>(code, code_verifier, client_id)
+    AS-->>App: Access token
+```
+
+### Three redirect URI options
+
+For returning the authorization response from the browser to the app, <Spec id="rfc8252" sec="7" /> lists three methods, and the authorization server MUST offer all three.
+
+| Method | Example | Rule |
+| --- | --- | --- |
+| Private-use URI scheme | `com.example.app:/oauth2redirect/example-provider` | MUST use a scheme that is the reverse of a domain name you control (<Spec id="rfc8252" sec="7.1" />). A scheme such as `myapp:` does not meet this requirement |
+| Claimed `https` scheme | `https://app.example.com/oauth2redirect/example-provider` | The OS guarantees which app receives the navigation, so it SHOULD be preferred over the other methods when available (<Spec id="rfc8252" sec="7.2" />) |
+| Loopback | `http://127.0.0.1:51004/oauth2redirect/example-provider` | Mainly for desktop apps. The authorization server MUST allow any port to be specified at request time (<Spec id="rfc8252" sec="7.3" />) |
+
+There are a few details to watch for with loopback.
+
+- Use an IP literal, `127.0.0.1` or `[::1]`, not `localhost`. Using `localhost` is NOT RECOMMENDED (<Spec id="rfc8252" sec="8.3" />). Depending on name resolution settings, the app might end up listening on an interface other than the loopback.
+- Do not assume a particular IP version. The client is RECOMMENDED to try binding on both IPv4 and IPv6 (<Spec id="rfc8252" sec="7.3" />).
+- Open the port when you start the authorization request, and close it once you receive the response (<Spec id="rfc8252" sec="8.3" />).
+
+### Registration and authorization server handling
+
+- A native app MUST be registered as a public client, except where, for example, dynamic client registration issues a per-instance secret (<Spec id="rfc8252" sec="8.4" />).
+- The authorization server MUST require redirect URIs to be registered in full, including the path, and MUST reject requests that do not **exactly match**. The exception is loopback, where the port number does not have to match (<Spec id="rfc8252" sec="8.4" />).
+- The authorization server SHOULD reject private-use URI schemes that do not contain a `.` (<Spec id="rfc8252" sec="8.4" />).
+- Requiring client authentication with a shared secret embedded in the app is NOT RECOMMENDED. An authorization server that requires it anyway MUST treat the client as a public client and MUST NOT accept the secret as proof of the client's identity (<Spec id="rfc8252" sec="8.5" />).
+
+## Browser-based apps (RFC 10017)
+
+For SPAs that run in the browser, best practices are defined in <Spec id="rfc10017" />, published in August 2026 as BCP 212. The RFC starts from the threat of "**what happens if malicious JavaScript runs in the app's origin**" (<Spec id="rfc10017" sec="5" />). A script injected through XSS or a supply chain attack is indistinguishable from the legitimate app's code.
+
+<Spec id="rfc10017" sec="5.1" /> splits the attack scenarios into four.
+
+| Attack scenario | Description |
+| --- | --- |
+| Single-execution token theft (<Spec id="rfc10017" sec="5.1.1" />) | Reads the tokens in storage and sends them out |
+| Persistent token theft (<Spec id="rfc10017" sec="5.1.2" />) | Runs periodically and keeps stealing refreshed tokens |
+| Acquisition and extraction of new tokens (<Spec id="rfc10017" sec="5.1.3" />) | The attacker runs a new authorization flow on its own (without showing anything on screen) and gets new tokens |
+| Proxying requests through the user's browser (<Spec id="rfc10017" sec="5.1.4" />) | Does not steal tokens, but makes API calls from the user's browser |
+
+The third one is the important one. No matter how well you protect storage, the attacker can **fetch new tokens** using the same steps as the legitimate app. This is why <Spec id="rfc10017" sec="8" /> states that even fully isolated token storage cannot address this threat.
+
+### Three architectures
+
+<Spec id="rfc10017" sec="6" /> presents three architectures, **in descending order of security**.
+
+```mermaid
+flowchart LR
+    subgraph P1["BFF (6.1)"]
+        direction LR
+        B1[Browser<br/>SPA] -- Cookie --> F1[BFF<br/>confidential client]
+        F1 -- Access token --> R1[(Resource server)]
+    end
+    subgraph P2["Token-mediating backend (6.2)"]
+        direction LR
+        B2[Browser<br/>SPA] -- Cookie --> F2[Backend<br/>confidential client]
+        F2 -. Hands over the access token .-> B2
+        B2 -- Access token --> R2[(Resource server)]
+    end
+    subgraph P3["Browser-based client (6.3)"]
+        direction LR
+        B3[Browser<br/>SPA = public client] -- Access token --> R3[(Resource server)]
+    end
+```
+
+| | BFF | Token-mediating backend | Browser-based client |
+| --- | --- | --- | --- |
+| OAuth client | Backend (confidential) | Backend (confidential) | JavaScript in the browser (public) |
+| Tokens in the browser | None (only a cookie session) | Access token | Access token and refresh token |
+| Communication to the API | The BFF sends everything on the browser's behalf | Directly from the browser | Directly from the browser |
+| Attack scenarios prevented | 5.1.1, 5.1.2, 5.1.3 | Refresh token abuse and 5.1.3 | None |
+| Attack scenarios remaining | 5.1.4 (request proxying) | Access token theft, 5.1.4 | All |
+| Implementation and operations burden | High (relays all API traffic) | Medium | Low |
+
+(The attack scenarios prevented come from the threat analysis sections of each architecture: <Spec id="rfc10017" sec="6.1.4" />, <Spec id="rfc10017" sec="6.2.4" />, and <Spec id="rfc10017" sec="6.3.4" />.)
+
+### What RFC 10017 recommends
+
+The summary section of each architecture says the following. These are recommendations written in lowercase English, not normative BCP 14 keywords such as MUST or SHOULD, but they are the RFC's clear position.
+
+- **BFF**: "strongly recommended" for business applications, sensitive applications, and applications that handle personal data (<Spec id="rfc10017" sec="6.1.4.3" />).
+- **Token-mediating backend**: when you consider it, it is strongly recommended to first evaluate whether you can adopt a BFF. It should be considered in preference to a BFF **only** when the use case or system requirements prevent a BFF (<Spec id="rfc10017" sec="6.2.4.4" />).
+- **Browser-based client**: "not recommended" for business applications, sensitive applications, and applications that handle personal data (<Spec id="rfc10017" sec="6.3.4.3" />).
+
+So for a typical app that handles user data, the BFF is the first choice. A browser-based client is not "forbidden in every case", but you should treat it as an option for when the data involved is of low importance.
+
+<Aside type="note" title="Same-domain apps may not need OAuth">
+<Spec id="rfc10017" sec="7.1" /> points out that for an app where the frontend and its own backend API are merely on the same domain, introducing OAuth between the frontend and the backend is in many cases unnecessary. It is enough to delegate login to an external provider with OpenID Connect and then manage state with a server-side cookie session.
+</Aside>
+
+### BFF requirements
+
+A BFF acts as a confidential client toward the authorization server, keeps the tokens inside a cookie-based session so they never reach the browser, and relays requests to the API with the access token attached (<Spec id="rfc10017" sec="6.1" />). The main requirements are as follows.
+
+- It MUST establish credentials with the authorization server and act as a confidential client, and MUST use the authorization code grant to obtain access tokens, as in <Spec id="rfc9700" sec="2.1.1" /> (<Spec id="rfc10017" sec="6.1.3.1" />).
+- Cookies MUST have `Secure` and `HttpOnly`. They SHOULD have `SameSite=Strict`, `Path=/`, and a prefix such as `__Host-Http-`, and SHOULD NOT have a `Domain` attribute (<Spec id="rfc10017" sec="6.1.3.2" />).
+- It MUST implement CSRF protection (<Spec id="rfc10017" sec="6.1.3.3" />). API calls to the BFF are authenticated by cookie, so they are a CSRF target just like an ordinary web app.
+- It MUST strictly restrict the hosts it relays to with an allowlist (<Spec id="rfc10017" sec="6.1.3.6" />). A BFF that can relay to any URL would send access tokens to an attacker's server.
+
+### Browser-based client requirements
+
+If you still choose a browser-based client, make sure it meets at least the following.
+
+- It MUST implement PKCE, and the authorization server MUST support and **enforce** it (<Spec id="rfc10017" sec="6.3.2.1" />).
+- It MUST prevent CSRF against the redirect URI (<Spec id="rfc10017" sec="6.3.2.2" />).
+- The authorization server MUST NOT require client authentication with a shared secret from a browser-based app (<Spec id="rfc10017" sec="6.3.3.1" />). Because the source code is delivered to the browser, a secret cannot stay secret.
+- Redirect URIs MUST be registered and matched by exact match (<Spec id="rfc10017" sec="6.3.3.2.1" />).
+- If refresh tokens are issued, the authorization server MUST use either rotation or sender-constraining, MUST either set a maximum lifetime or expire refresh tokens that go unused for some time, and MUST NOT extend the lifetime beyond that of the initial refresh token when rotating (<Spec id="rfc10017" sec="6.3.2.3" />).
+- It MUST NOT use the implicit grant (<Spec id="rfc10017" sec="7.2" />).
+
+### Where to store tokens in the browser
+
+<Spec id="rfc10017" sec="8" /> lays out the properties of each token storage location, but the conclusion is that **no storage location fully prevents exfiltration by a malicious script**.
+
+| Storage location | Properties |
+| --- | --- |
+| Cookie written from JavaScript | NOT RECOMMENDED because it can be sent to the server unintentionally (<Spec id="rfc10017" sec="8.1" />). Not the same thing as the BFF's `HttpOnly` cookie |
+| Service Worker | Can be isolated from the app, but tokens MUST NOT be stored in persistent storage shared with the main window (such as IndexedDB) (<Spec id="rfc10017" sec="8.2" />) |
+| Web Worker | Can isolate the refresh token from the main code, but cannot protect the access token (<Spec id="rfc10017" sec="8.3" />) |
+| Memory | Exposure is limited to the running context, but the token disappears when the page reloads (<Spec id="rfc10017" sec="8.4" />) |
+| `localStorage` / `sessionStorage` / IndexedDB | Readable by scripts from the same origin (<Spec id="rfc10017" sec="8.5" />) |
+
+Clever storage only makes existing tokens harder to steal. It does not stop an attacker from fetching new tokens (<Spec id="rfc10017" sec="5.1.3" />). This is why the BFF, which keeps tokens out of the browser, is the recommended choice.
+
+## Common mistakes
+
+- **Embedding a client secret in a SPA or mobile app.** A secret that can be extracted is not a secret. Register it as a public client and use PKCE.
+- **Thinking an authorization server setting that requires `client_secret` from a public client is "secure".** The authorization server MUST NOT treat it as proof of identity.
+- **Sending the ID and secret with Basic authentication without URL-encoding them.** Authentication fails for secrets that contain symbols. Leave it to the library, and specify the registered method explicitly.
+- **Sending both a Basic header and a form `client_secret`.** Only one authentication method may be used per request.
+- **Putting the token endpoint URL in the `aud` of a `private_key_jwt`.** RFC 10070 prohibits this. Put in only the issuer identifier.
+- **Showing the login screen in a WebView in a native app.** Use an external browser or an in-app browser tab.
+- **Using `localhost` in a loopback redirect URI.** Use `127.0.0.1` or `[::1]`.
+- **Ending the design at "it's a SPA, so tokens go in `localStorage`".** If you handle personal data, consider a BFF first.
+
+## Summary
+
+- The client type depends on whether the client can protect its credentials. An app running on the user's device is a public client.
+- A public client MUST use PKCE and cannot rely on a secret. The authorization server must detect refresh token reuse.
+- For confidential client authentication, asymmetric methods (`private_key_jwt`, mTLS) are RECOMMENDED. The `aud` of a `private_key_jwt` is only the issuer identifier (RFC 10070).
+- A native app authorizes through an external browser (in-app browser tab) and does not use an embedded WebView. Prefer a claimed `https` redirect.
+- For browser-based apps that handle business, sensitive, or personal data, a BFF is strongly recommended. A browser-based client is not recommended for such apps.
+
+## Read next
+
+<CardGrid>
+	<LinkCard title="Authorization code flow + PKCE" href="../authorization-code-pkce/" description="The basic flow used by both public and confidential clients" />
+	<LinkCard title="Access tokens and refresh tokens" href="../tokens/" description="Rotation, sender-constraining, and revocation" />
+	<LinkCard title="Security BCP (RFC 9700) and OAuth 2.1" href="../security-bcp/" description="A list of the main attacks and countermeasures" />
+	<LinkCard title="Call an API with the client credentials grant in Go" href="../../../guides/client/client-credentials-go/" description="Implement server-to-server communication for a confidential client" />
+</CardGrid>

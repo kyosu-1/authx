@@ -1,0 +1,127 @@
+---
+title: Add the authorization code flow + PKCE to a Go web app
+description: Steps for safely adding the OAuth 2.0 authorization code flow + PKCE to a server-side Go web app with golang.org/x/oauth2. The focus is on what the library does not do for you.
+sidebar:
+  order: 2
+specs: [rfc6749, rfc7636, rfc9700, rfc9207, rfc6265]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+In this guide, you add the OAuth 2.0 authorization code flow + PKCE to a Go web app that runs on the server side (a confidential client). The library is the standard [`golang.org/x/oauth2`](https://pkg.go.dev/golang.org/x/oauth2).
+
+How the flow itself works is explained in [Authorization code flow + PKCE](../../../protocols/oauth/authorization-code-pkce/). This page sticks to what to write, and in what order.
+
+<Aside type="note" title="If your goal is login (knowing who the user is)">
+OAuth 2.0 is a mechanism for obtaining permission to call an API (an access token). **It is not a mechanism for verifying who the user is.** If you want to identify the user, as in "Sign in with Google", use OpenID Connect. OpenID Connect adds ID token validation on top of the flow in this guide.
+</Aside>
+
+## Finished layout
+
+<FileTree>
+- practice/oauth/webapp/
+  - webapp.go Handlers for starting login and for the callback
+  - webapp_test.go Test of the whole flow using a fake authorization server
+</FileTree>
+
+The full code is in [practice/oauth/webapp](https://github.com/kyosu-1/authx/tree/main/practice/oauth/webapp).
+
+## What the library does and what your app does
+
+`x/oauth2` takes care of building URLs, computing PKCE, and sending and parsing the token request. The following items, however, remain **your app's responsibility**. If you get these wrong, using the library does not make you safe.
+
+| Task | Who | Basis |
+|---|---|---|
+| Build the authorization request URL and compute `code_challenge` | Library | <Spec id="rfc7636" sec="4.2" /> |
+| Send the token request, authenticate the client, parse the response | Library | <Spec id="rfc6749" sec="4.1.3" /> |
+| Store `state` and `code_verifier` **bound to the browser that started the login** | **App** | <Spec id="rfc9700" sec="2.1.1" /> |
+| Validate `state` in the callback | **App** | <Spec id="rfc9700" sec="4.7.1" /> |
+| Validate `iss` in the callback (if the authorization server supports it) | **App** | <Spec id="rfc9207" sec="2.4" /> |
+| Reliably discard `state` and `code_verifier` once used | **App** | <Spec id="rfc9700" sec="4.2.4" /> (`state` should be invalidated after its first use) |
+| Keep tokens on the server and do not hand them to the browser | **App** | <Spec id="rfc6749" sec="10.3" /> (an access token is shared only with parties that need it, such as the client it was issued to) |
+
+## Steps
+
+<Steps>
+
+1. ### Register the client with the authorization server
+
+   In the authorization server's admin console or similar, register and obtain the following values.
+
+   - **Redirect URI**: for example `https://app.example/callback`. The authorization server compares it by exact match (<Spec id="rfc9700" sec="2.1" />), so match it exactly, down to the trailing slash and port number.
+   - **Client ID** and **client secret**. Manage the secret with environment variables or a secret manager, and keep it out of the repository.
+   - **Client authentication method**. This guide uses `client_secret_basic`.
+   - The authorization server's **issuer identifier**. If `authorization_response_iss_parameter_supported` is `true` in the metadata (`/.well-known/oauth-authorization-server` and so on), the authorization response includes `iss`.
+
+2. ### Create the x/oauth2 config
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="config" />
+
+   Set `AuthStyle` explicitly to match the registered authentication method. The default auto-detection retries with a different method when the first one fails. That makes the behavior hard to follow, so we recommend setting it explicitly in production.
+
+3. ### Write the login start handler
+
+   Create a new `state` and `code_verifier` for every login. **Store them on the server**, and give the browser only an unguessable random ID in a cookie.
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="pending" />
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="login" />
+
+   Each cookie attribute has a purpose.
+
+   - `HttpOnly`: makes the cookie unreadable from JavaScript.
+   - `Secure` and the `__Host-` prefix: send the cookie only over HTTPS and prevent subdomains from overwriting it (<Spec id="rfc6265" />. The `__Host-` prefix is defined in the Cookie spec revision in progress, and the major browsers have implemented it).
+   - `SameSite=Lax`: the redirect back from the authorization server is a top-level GET navigation. With `Strict`, the cookie is not sent in this case and login fails.
+
+4. ### Write the callback handler
+
+   In the callback, exchange the code **only after all validation is done**.
+
+   <GoCode file="practice/oauth/webapp/webapp.go" region="callback" />
+
+   The order matters.
+
+   1. Once you take out the pending transaction, **delete it immediately**. This is so that a replay of the same callback is not accepted.
+   2. Check `iss`. `x/oauth2` does not do this validation.
+   3. Check `state`.
+   4. If there is an `error` parameter, treat it as a failure. This is also where you land when the user denies consent.
+   5. Exchange the code with the `code_verifier` attached using `VerifierOption`.
+
+5. ### Store the tokens you received
+
+   Store the access token and refresh token on the server (a session store or database), and give the browser only your app's own session cookie. If you hand tokens to the browser, a single XSS (cross-site scripting) flaw puts more at risk of theft. A refresh token lives longer than an access token and has a bigger impact, so consider encrypting it if you store it in a database.
+
+6. ### Verify the attack scenarios with tests
+
+   Stand up a fake authorization server with `httptest`, and check not only the happy path but also that a "replayed callback" and a "callback from a browser that did not log in" are rejected.
+
+   ```sh
+   go test ./practice/oauth/webapp/
+   ```
+
+</Steps>
+
+## Checklist
+
+- [ ] `state` and `code_verifier` are newly generated for every login
+- [ ] They are stored on the server, and the browser gets only an unguessable ID
+- [ ] The callback validates `iss` (when supported) and `state` before exchanging the code
+- [ ] The pending transaction is deleted immediately after use
+- [ ] The pending transaction has an expiration (for example, 10 minutes)
+- [ ] The redirect URI matches the registered value exactly
+- [ ] The client secret is not in the code or the repository
+- [ ] Tokens are not handed to the browser
+- [ ] Error details (such as `error_description`) go to the log, and the user sees only a generic message
+
+<Aside type="caution" title="Before you take this example to production">
+The example stores pending transactions in an in-memory map. If you run on multiple servers, replace it with a shared store such as Redis. You also need a way to clean up expired entries.
+</Aside>
+
+## Read next
+
+- [Authorization code flow + PKCE](../../../protocols/oauth/authorization-code-pkce/): the spec basis for each step, and details of the attacks PKCE prevents
+- [Access tokens and refresh tokens](../../../protocols/oauth/tokens/): refresh token rotation, revocation, and handling at logout
