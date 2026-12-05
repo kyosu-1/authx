@@ -18,8 +18,9 @@ interface Props {
 }
 
 const { file, region, title, mark } = Astro.props;
-const { code, startLine } = readGoSource(file, region);
-const lineCount = code.split('\n').length;
+const lang = Astro.locals.starlightRoute.lang === 'en' ? 'en' : 'ja';
+// 行範囲はフィルタ前の元ソースの行数で出す
+const { code, startLine, lineCount } = readGoSource(file, region, lang);
 const href = `https://github.com/kyosu-1/authx/blob/main/${file}#L${startLine}-L${startLine + lineCount - 1}`;
 ---
 
