@@ -14,12 +14,14 @@ import (
 
 // fakeAS は認可サーバーの最小限の偽物。認可エンドポイントでの
 // ユーザー認証と同意は省略し、テストから直接コードを発行する。
+// en: fakeAS is a minimal fake of an authorization server. It skips user authentication
+// en: and consent at the authorization endpoint and issues codes directly from the test.
 type fakeAS struct {
 	t      *testing.T
 	issuer string
 
 	mu    sync.Mutex
-	codes map[string]issuedCode // code -> 発行時の情報
+	codes map[string]issuedCode // code -> 発行時の情報 // en: code -> information at issuance
 }
 
 type issuedCode struct {
@@ -30,13 +32,15 @@ type issuedCode struct {
 }
 
 const (
-	testClientID     = "my client" // スペースを含めて form-urlencode の扱いを確かめる
-	testClientSecret = "s3cr:et"   // ':' を含めて Basic 認証のエンコードを確かめる
+	testClientID     = "my client" // スペースを含めて form-urlencode の扱いを確かめる // en: Contains a space to check the form-urlencode handling
+	testClientSecret = "s3cr:et"   // ':' を含めて Basic 認証のエンコードを確かめる // en: Contains ':' to check the Basic authentication encoding
 	testRedirectURI  = "https://client.example/callback"
 )
 
 // authorize は認可リクエストを受け取ったつもりでコードを発行し、
 // リダイレクト先（クライアントのコールバック）のクエリを返す。
+// en: authorize pretends to receive an authorization request, issues a code, and
+// en: returns the query of the redirect target (the client's callback).
 func (as *fakeAS) authorize(authURL string) url.Values {
 	u, err := url.Parse(authURL)
 	if err != nil {
@@ -72,6 +76,7 @@ func (as *fakeAS) tokenHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// クライアント認証（client_secret_basic）。値は form-urlencode されている
+	// en: Client authentication (client_secret_basic). The values are form-urlencoded
 	user, pass, ok := r.BasicAuth()
 	if !ok {
 		fail(401, "invalid_client")
@@ -86,7 +91,7 @@ func (as *fakeAS) tokenHandler(w http.ResponseWriter, r *http.Request) {
 
 	as.mu.Lock()
 	ic, found := as.codes[r.PostForm.Get("code")]
-	delete(as.codes, r.PostForm.Get("code")) // 認可コードは 1 回限り
+	delete(as.codes, r.PostForm.Get("code")) // 認可コードは 1 回限り // en: An authorization code is single-use
 	as.mu.Unlock()
 	switch {
 	case !found, ic.clientID != id, ic.redirectURI != r.PostForm.Get("redirect_uri"):
@@ -158,6 +163,7 @@ func TestFlow_Success(t *testing.T) {
 	}
 
 	// 同じコードの再利用は拒否される
+	// en: Reusing the same code is rejected
 	_, err = cfg.Exchange(context.Background(), code, tx)
 	var te *TokenError
 	if !errors.As(err, &te) || te.Code != "invalid_grant" {
@@ -168,14 +174,18 @@ func TestFlow_Success(t *testing.T) {
 // #region injection-test
 // 攻撃者が被害者の認可コードを盗み、自分で始めたログインのコールバックに注入しても、
 // 攻撃者のセッションの code_verifier では交換できない（RFC 9700 §4.5, §4.5.3.1）。
+// en: Even if an attacker steals the victim's authorization code and injects it into the callback of a login the attacker started,
+// en: it cannot be exchanged with the code_verifier of the attacker's session (RFC 9700 §4.5, §4.5.3.1).
 func TestFlow_CodeInjectionIsBlockedByPKCE(t *testing.T) {
 	as, cfg := setup(t)
 	// 被害者のログインで発行された認可コード（被害者の code_challenge に結び付いている）
+	// en: The authorization code issued for the victim's login (bound to the victim's code_challenge)
 	victimTx, _ := NewTransaction()
 	victimURL, _ := cfg.AuthCodeURL(victimTx)
 	stolen := as.authorize(victimURL).Get("code")
 
 	// 攻撃者は自分のブラウザでログインを始め、盗んだコードを送り込む
+	// en: The attacker starts a login in their own browser and injects the stolen code
 	attackerTx, _ := NewTransaction()
 	_, err := cfg.Exchange(context.Background(), stolen, attackerTx)
 	var te *TokenError

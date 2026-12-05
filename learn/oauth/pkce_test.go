@@ -3,6 +3,7 @@ package oauth
 import "testing"
 
 // RFC 7636 Appendix B のテストベクタ。
+// en: Test vector from RFC 7636 Appendix B.
 func TestS256Challenge_RFC7636AppendixB(t *testing.T) {
 	const (
 		verifier  = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"

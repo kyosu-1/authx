@@ -41,12 +41,17 @@ func TestCheckPKCEAtAuthorization(t *testing.T) {
 // クライアントに送り込む。クライアントは被害者のセッションの code_verifier を付けて
 // トークンリクエストを送るので、認可サーバーは「challenge がないのに verifier が届いた」ことで
 // 攻撃に気付ける（RFC 9700 §4.8.2）。
+// en: PKCE downgrade attack (RFC 9700 §4.8.1): the attacker removes the code_challenge from the authorization request
+// en: of a flow started on their own device, obtains an authorization code not bound to PKCE, and injects it into
+// en: the client via the victim's browser. The client sends a token request with the code_verifier of the victim's session,
+// en: so the authorization server can notice the attack from "a verifier arrived without a challenge" (RFC 9700 §4.8.2).
 func TestCheckPKCEAtToken_RejectsDowngrade(t *testing.T) {
 	victimVerifier, err := NewCodeVerifier()
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 攻撃者の認可リクエストには code_challenge がなかった（PKCE 任意の認可サーバー）
+	// en: The attacker's authorization request had no code_challenge (an authorization server where PKCE is optional)
 	stored, err := CheckPKCEAtAuthorization("", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -56,6 +61,7 @@ func TestCheckPKCEAtToken_RejectsDowngrade(t *testing.T) {
 	}
 
 	// PKCE を必須にしていれば、攻撃者の認可リクエストの時点で止まる
+	// en: If PKCE is required, it is stopped at the attacker's authorization request
 	if _, err := CheckPKCEAtAuthorization("", "", true); !errors.Is(err, ErrPKCERequired) {
 		t.Fatalf("err = %v, want ErrPKCERequired", err)
 	}

@@ -29,6 +29,7 @@ func newTestKey(t *testing.T) *ecdsa.PrivateKey {
 }
 
 // forgeAssertion は任意のヘッダーとクレームで署名した JWT を作る（攻撃や旧形式の再現用）。
+// en: forgeAssertion builds a JWT signed with arbitrary headers and claims (to reproduce attacks or the old format).
 func forgeAssertion(t *testing.T, key *ecdsa.PrivateKey, header map[string]any, claims map[string]any) string {
 	t.Helper()
 	s, err := signES256(key, header, claims)
@@ -55,13 +56,14 @@ func TestNewClientAssertion_HeaderAndClaims(t *testing.T) {
 		t.Fatal(err)
 	}
 	// RFC 10070 §4.1 の例と同じ形
+	// en: Same shape as the example in RFC 10070 §4.1
 	if h["typ"] != "client-authentication+jwt" || h["alg"] != "ES256" || h["kid"] != "16" {
 		t.Errorf("header = %v", h)
 	}
 	if c["iss"] != assertionClientID || c["sub"] != assertionClientID {
 		t.Errorf("iss/sub = %v/%v", c["iss"], c["sub"])
 	}
-	if c["aud"] != testASIssuer { // 配列ではなく issuer 1 つ
+	if c["aud"] != testASIssuer { // 配列ではなく issuer 1 つ // en: A single issuer, not an array
 		t.Errorf("aud = %v", c["aud"])
 	}
 	if c["jti"] == "" || c["jti"] == nil {
@@ -88,6 +90,7 @@ func TestSetClientAssertion(t *testing.T) {
 
 // #region audience-test
 // RFC 10070 で禁止された aud の値は、署名が正しくても拒否する。
+// en: An aud value forbidden by RFC 10070 is rejected even if the signature is valid.
 func TestVerifyClientAssertion_RejectsAmbiguousAudience(t *testing.T) {
 	key := newTestKey(t)
 	now := time.Now()
@@ -100,8 +103,10 @@ func TestVerifyClientAssertion_RejectsAmbiguousAudience(t *testing.T) {
 	}
 	cases := map[string]any{
 		// RFC 7523 では MAY だったが、RFC 10070 で MUST NOT になった
+		// en: This was MAY in RFC 7523, but became MUST NOT in RFC 10070
 		"token endpoint URL": testTokenEndpoint,
 		// issuer を含んでいても「唯一の値」でなければ拒否
+		// en: Reject it unless it is the "sole value", even if it contains the issuer
 		"issuer plus another value": []string{testASIssuer, "https://other.example"},
 		"different issuer":          "https://attacker.example",
 	}
@@ -116,6 +121,7 @@ func TestVerifyClientAssertion_RejectsAmbiguousAudience(t *testing.T) {
 	}
 
 	// issuer 1 つだけなら、文字列でも 1 要素の配列でも受け入れる
+	// en: If it is only the issuer, accept it whether as a string or as a one-element array
 	for _, aud := range []any{testASIssuer, []string{testASIssuer}} {
 		jwt := forgeAssertion(t, key, header, base(aud))
 		if err := VerifyClientAssertion(jwt, &key.PublicKey, assertionClientID, testASIssuer, now); err != nil {
@@ -128,6 +134,7 @@ func TestVerifyClientAssertion_RejectsAmbiguousAudience(t *testing.T) {
 
 func TestVerifyClientAssertion_UntypedIsAccepted(t *testing.T) {
 	// typ のない JWT を拒否するのは NOT RECOMMENDED（RFC 10070 §4）
+	// en: Rejecting a JWT without typ is NOT RECOMMENDED (RFC 10070 §4)
 	key := newTestKey(t)
 	now := time.Now()
 	jwt := forgeAssertion(t, key, map[string]any{"alg": "ES256"}, map[string]any{
