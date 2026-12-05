@@ -10,6 +10,19 @@
 // # テスト専用です
 //
 // 実在の OP の動作を簡略化しています。本番で使わないでください。
+// en: Package fakeop is a fake OpenID Provider (OP) for use in tests.
+// en:
+// en: It runs as an httptest TLS server and provides Discovery (/.well-known/openid-configuration),
+// en: the JWK Set, the authorization endpoint, the token endpoint, and the UserInfo endpoint.
+// en: The authorization endpoint shows no login screen and immediately treats the login as successful,
+// en: returning an authorization code.
+// en:
+// en: To reproduce attack scenarios, it has a hook that rewrites the ID Token it issues and a
+// en: method that rotates the signing key.
+// en:
+// en: # For tests only
+// en:
+// en: It simplifies the behavior of a real OP. Do not use it in production.
 package fakeop
 
 import (
@@ -34,13 +47,15 @@ import (
 )
 
 // Key は OP の署名鍵。
+// en: Key is the OP's signing key.
 type Key struct {
 	ID     string
-	Alg    string // "RS256" または "ES256"
+	Alg    string // "RS256" または "ES256" // en: "RS256" or "ES256"
 	signer crypto.Signer
 }
 
 // NewKey は署名鍵を生成する。alg は "RS256" か "ES256"。
+// en: NewKey generates a signing key. alg is "RS256" or "ES256".
 func NewKey(id, alg string) *Key {
 	var (
 		s   crypto.Signer
@@ -61,6 +76,7 @@ func NewKey(id, alg string) *Key {
 }
 
 // JWK は公開鍵を JWK（RFC 7517）の形で返す。
+// en: JWK returns the public key in JWK form (RFC 7517).
 func (k *Key) JWK() map[string]any {
 	b64 := base64.RawURLEncoding.EncodeToString
 	m := map[string]any{"kid": k.ID, "use": "sig", "alg": k.Alg}
@@ -83,11 +99,13 @@ func (k *Key) JWK() map[string]any {
 }
 
 // Sign はクレームに署名した JWS Compact Serialization を返す。ヘッダは alg と kid。
+// en: Sign returns the JWS Compact Serialization of the claims, signed. The header has alg and kid.
 func (k *Key) Sign(claims map[string]any) string {
 	return k.SignWithHeader(map[string]any{"alg": k.Alg, "kid": k.ID}, claims)
 }
 
 // SignWithHeader はヘッダを指定して署名する。alg ヘッダの値に関係なく、鍵本来のアルゴリズムで署名する。
+// en: SignWithHeader signs with the given header. It signs with the key's own algorithm regardless of the value of the alg header.
 func (k *Key) SignWithHeader(header, claims map[string]any) string {
 	enc := func(v any) string {
 		b, err := json.Marshal(v)
@@ -111,7 +129,7 @@ func (k *Key) SignWithHeader(header, claims map[string]any) string {
 		if err != nil {
 			panic(err)
 		}
-		sig = make([]byte, 64) // JWS の ES256 は R || S（各 32 オクテット）
+		sig = make([]byte, 64) // JWS の ES256 は R || S（各 32 オクテット） // en: ES256 in JWS is R || S (32 octets each)
 		r.FillBytes(sig[:32])
 		s.FillBytes(sig[32:])
 	}
@@ -119,6 +137,7 @@ func (k *Key) SignWithHeader(header, claims map[string]any) string {
 }
 
 // grant は発行済みの認可コードに紐づく情報。
+// en: grant is the information bound to an issued authorization code.
 type grant struct {
 	clientID      string
 	redirectURI   string
@@ -128,36 +147,46 @@ type grant struct {
 }
 
 // OP は偽の OpenID Provider。
+// en: OP is the fake OpenID Provider.
 type OP struct {
 	Server *httptest.Server
 	// Issuer は OP の issuer 識別子（サーバーの URL）。
+	// en: Issuer is the OP's issuer identifier (the server's URL).
 	Issuer       string
 	ClientID     string
 	ClientSecret string
 
 	// Subject はログインしたことにするユーザーの sub。
+	// en: Subject is the sub of the user treated as logged in.
 	Subject string
 	// ExtraClaims は ID トークンと UserInfo レスポンスに追加するクレーム（email など）。
+	// en: ExtraClaims are claims added to the ID Token and the UserInfo response (email, etc.).
 	ExtraClaims map[string]any
 	// UserInfoSubject が空でなければ、UserInfo レスポンスの sub をこの値にする（すり替えの再現用）。
+	// en: If UserInfoSubject is not empty, the sub in the UserInfo response is set to this value (to reproduce substitution).
 	UserInfoSubject string
 	// MetadataIssuer が空でなければ、Discovery の issuer をこの値にする（なりすましの再現用）。
+	// en: If MetadataIssuer is not empty, the issuer in Discovery is set to this value (to reproduce impersonation).
 	MetadataIssuer string
 	// TamperIDToken が nil でなければ、署名直前の ID トークンのクレームを書き換える。
+	// en: If TamperIDToken is not nil, it rewrites the ID Token's claims just before signing.
 	TamperIDToken func(claims map[string]any)
 	// OmitIssParam が true なら、認可レスポンスに iss パラメータ（RFC 9207）を付けない。
 	// メタデータでは対応を宣言したままなので、RP はこのレスポンスを拒否しなければならない。
+	// en: If OmitIssParam is true, the iss parameter (RFC 9207) is not added to the authorization response.
+	// en: The metadata still declares support for it, so the RP MUST reject this response.
 	OmitIssParam bool
 
 	mu        sync.Mutex
-	keys      []*Key // JWK Set に載せる鍵
-	signing   *Key   // ID トークンの署名に使う鍵
+	keys      []*Key // JWK Set に載せる鍵 // en: keys to include in the JWK Set
+	signing   *Key   // ID トークンの署名に使う鍵 // en: key used to sign ID Tokens
 	codes     map[string]grant
-	tokens    map[string]string // アクセストークン → sub
+	tokens    map[string]string // アクセストークン → sub // en: access token -> sub
 	jwksCount int
 }
 
 // New は偽の OP を起動する。使い終わったら Close を呼ぶ。
+// en: New starts a fake OP. Call Close when you are done.
 func New(clientID, clientSecret string, key *Key) *OP {
 	op := &OP{
 		ClientID:     clientID,
@@ -183,12 +212,15 @@ func New(clientID, clientSecret string, key *Key) *OP {
 }
 
 // Close はサーバーを止める。
+// en: Close stops the server.
 func (op *OP) Close() { op.Server.Close() }
 
 // Client は OP の TLS 証明書を信頼する HTTP クライアントを返す。
+// en: Client returns an HTTP client that trusts the OP's TLS certificate.
 func (op *OP) Client() *http.Client { return op.Server.Client() }
 
 // SigningKey は現在の署名鍵を返す。
+// en: SigningKey returns the current signing key.
 func (op *OP) SigningKey() *Key {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -197,6 +229,8 @@ func (op *OP) SigningKey() *Key {
 
 // RotateKey は新しい鍵で署名を始める。keepOld が true なら古い鍵も JWK Set に残す
 // （OIDC Core §10.1.1 は、退役した鍵をしばらく残すことを推奨している）。
+// en: RotateKey starts signing with a new key. If keepOld is true, the old key is also kept in the JWK Set
+// en: (OIDC Core §10.1.1 recommends keeping retired keys for a while).
 func (op *OP) RotateKey(k *Key, keepOld bool) {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -209,6 +243,7 @@ func (op *OP) RotateKey(k *Key, keepOld bool) {
 }
 
 // JWKSFetches は JWK Set が取得された回数を返す。
+// en: JWKSFetches returns the number of times the JWK Set has been fetched.
 func (op *OP) JWKSFetches() int {
 	op.mu.Lock()
 	defer op.mu.Unlock()
@@ -216,6 +251,7 @@ func (op *OP) JWKSFetches() int {
 }
 
 // IDTokenClaims は、この OP が通常発行する ID トークンのクレームを返す。
+// en: IDTokenClaims returns the claims of the ID Token this OP normally issues.
 func (op *OP) IDTokenClaims(nonce string, authTime time.Time) map[string]any {
 	now := time.Now()
 	c := map[string]any{
@@ -269,6 +305,7 @@ func (op *OP) jwks(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorize はユーザーがログインして同意した、という前提で即座に認可コードを返す。
+// en: authorize immediately returns an authorization code, on the premise that the user has logged in and consented.
 func (op *OP) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if q.Get("client_id") != op.ClientID || q.Get("response_type") != "code" ||
@@ -322,14 +359,14 @@ func (op *OP) token(w http.ResponseWriter, r *http.Request) {
 	}
 	op.mu.Lock()
 	g, found := op.codes[r.PostForm.Get("code")]
-	delete(op.codes, r.PostForm.Get("code")) // 認可コードは 1 回限り
+	delete(op.codes, r.PostForm.Get("code")) // 認可コードは 1 回限り // en: an authorization code is single-use
 	op.mu.Unlock()
 	verifier := r.PostForm.Get("code_verifier")
 	switch {
 	case !found, g.clientID != id, g.redirectURI != r.PostForm.Get("redirect_uri"):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
-	case g.codeChallenge == "" && verifier != "": // PKCE ダウングレード対策（RFC 9700 §4.8）
+	case g.codeChallenge == "" && verifier != "": // PKCE ダウングレード対策（RFC 9700 §4.8） // en: PKCE downgrade protection (RFC 9700 §4.8)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 		return
 	case g.codeChallenge != "" && s256(verifier) != g.codeChallenge:

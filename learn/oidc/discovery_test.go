@@ -31,11 +31,14 @@ func TestDiscover(t *testing.T) {
 // なりすまし（OIDC Discovery §7.2）: 攻撃者のサーバーが、正規の OP の issuer を名乗る
 // メタデータ（エンドポイントと署名鍵は攻撃者のもの）を返す。RP が取得に使った URL と
 // メタデータの issuer が一致しないので、このメタデータは使われない。
+// en: Impersonation (OIDC Discovery §7.2): the attacker's server returns metadata that claims the
+// en: issuer of the legitimate OP (the endpoints and signing keys are the attacker's). The URL the RP
+// en: used to fetch it does not match the issuer in the metadata, so this metadata is not used.
 func TestDiscoverRejectsImpersonation(t *testing.T) {
 	testKeys()
 	evil := fakeop.New(testClientID, "secret", attackerKey)
 	defer evil.Close()
-	evil.MetadataIssuer = "https://accounts.example.com" // 正規の OP の issuer を名乗る
+	evil.MetadataIssuer = "https://accounts.example.com" // 正規の OP の issuer を名乗る // en: claims the legitimate OP's issuer
 
 	_, err := Discover(context.Background(), evil.Client(), evil.Issuer)
 	if !errors.Is(err, ErrIssuerMismatch) {
@@ -46,6 +49,7 @@ func TestDiscoverRejectsImpersonation(t *testing.T) {
 // #endregion attack-impersonation
 
 // issuer の比較は完全一致。末尾のスラッシュだけの違いでも拒否する。
+// en: The issuer comparison is an exact match. A difference of only a trailing slash is also rejected.
 func TestDiscoverTrailingSlash(t *testing.T) {
 	testKeys()
 	op := fakeop.New(testClientID, "secret", opKeyES)
@@ -58,6 +62,7 @@ func TestDiscoverTrailingSlash(t *testing.T) {
 }
 
 // issuer にパスがある場合は、パスの後ろに /.well-known/openid-configuration を付ける（Discovery §4.1）。
+// en: If the issuer has a path, /.well-known/openid-configuration is appended after the path (Discovery §4.1).
 func TestDiscoverIssuerWithPath(t *testing.T) {
 	var srv *httptest.Server
 	var gotPath string
@@ -99,13 +104,13 @@ func TestDiscoverRejectsInvalidResponses(t *testing.T) {
 	}{
 		{"404", http.StatusNotFound, "application/json", func(string) string { return `{}` }, ErrInvalidMetadata},
 		{"HTML", http.StatusOK, "text/html", func(string) string { return `<html></html>` }, ErrInvalidMetadata},
-		{"jwks_uri がない", http.StatusOK, "application/json",
+		{"missing jwks_uri", http.StatusOK, "application/json",
 			func(iss string) string { return `{"issuer": "` + iss + `", ` + good + `}` }, ErrInvalidMetadata},
-		{"jwks_uri が http", http.StatusOK, "application/json",
+		{"jwks_uri is http", http.StatusOK, "application/json",
 			func(iss string) string {
 				return `{"issuer": "` + iss + `", "jwks_uri": "http://op.example/jwks", ` + good + `}`
 			}, ErrInvalidMetadata},
-		{"issuer がない", http.StatusOK, "application/json",
+		{"missing issuer", http.StatusOK, "application/json",
 			func(string) string { return `{"jwks_uri": "https://op.example/jwks", ` + good + `}` }, ErrIssuerMismatch},
 	}
 	for _, tt := range tests {
@@ -126,12 +131,12 @@ func TestDiscoverRejectsInvalidResponses(t *testing.T) {
 
 func TestDiscoverRejectsInvalidIssuer(t *testing.T) {
 	for _, iss := range []string{
-		"http://op.example",            // https でない
-		"https://op.example?x=1",       // クエリを含む
-		"https://op.example#frag",      // フラグメントを含む
-		"https://user@op.example",      // ユーザー情報を含む
-		"op.example",                   // スキームがない
-		"https:///no-host/.well-known", // ホストがない
+		"http://op.example",            // https でない // en: not https
+		"https://op.example?x=1",       // クエリを含む // en: contains a query
+		"https://op.example#frag",      // フラグメントを含む // en: contains a fragment
+		"https://user@op.example",      // ユーザー情報を含む // en: contains user info
+		"op.example",                   // スキームがない // en: no scheme
+		"https:///no-host/.well-known", // ホストがない // en: no host
 	} {
 		if _, err := Discover(context.Background(), nil, iss); !errors.Is(err, ErrInvalidIssuer) {
 			t.Errorf("%q: err = %v, want ErrInvalidIssuer", iss, err)
@@ -140,6 +145,7 @@ func TestDiscoverRejectsInvalidIssuer(t *testing.T) {
 }
 
 // fakeClock はテスト用の時計。
+// en: fakeClock is a clock for tests.
 type fakeClock struct {
 	mu  sync.Mutex
 	now time.Time
@@ -153,6 +159,7 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 // setupRotation は偽の OP と、その OP の Discovery から作った検証器を返す。
+// en: setupRotation returns a fake OP and a validator built from that OP's Discovery.
 func setupRotation(t *testing.T) (*fakeop.OP, *Validator, *fakeClock) {
 	t.Helper()
 	testKeys()
@@ -175,12 +182,15 @@ func signedBy(op *fakeop.OP, k *fakeop.Key) string {
 // #region rotation-test
 // 鍵のローテーション（OIDC Core §10.1.1）: OP が新しい鍵で署名し始めたら、
 // RP は知らない kid を見て jwks_uri から鍵を取り直す。
+// en: Key rotation (OIDC Core §10.1.1): when the OP starts signing with a new key,
+// en: the RP sees an unknown kid and re-fetches the keys from jwks_uri.
 func TestKeyRotation(t *testing.T) {
 	op, v, clock := setupRotation(t)
 	ctx := context.Background()
 	req := AuthRequest{Nonce: testNonce}
 
 	// 1 回目の検証で JWK Set を取得し、2 回目はキャッシュを使う
+	// en: The first validation fetches the JWK Set; the second uses the cache
 	for range 2 {
 		if _, err := v.Validate(ctx, signedBy(op, opKeyRS), req); err != nil {
 			t.Fatal(err)
@@ -192,6 +202,8 @@ func TestKeyRotation(t *testing.T) {
 
 	// しばらくして、OP が新しい鍵 rs-2 を JWK Set に追加し、署名に使い始める。
 	// キャッシュの有効期間（1 時間）内なので、取り直しのきっかけは「知らない kid」だけ
+	// en: Some time later, the OP adds a new key rs-2 to the JWK Set and starts signing with it.
+	// en: We are within the cache lifetime (1 hour), so the only trigger for a re-fetch is the unknown kid
 	clock.Advance(2 * time.Minute)
 	newKey := fakeop.NewKey("rs-2", "RS256")
 	op.RotateKey(newKey, true)
@@ -199,10 +211,11 @@ func TestKeyRotation(t *testing.T) {
 		t.Fatalf("after rotation: %v", err)
 	}
 	if n := op.JWKSFetches(); n != 2 {
-		t.Fatalf("JWKS fetches = %d, want 2（知らない kid で取り直す）", n)
+		t.Fatalf("JWKS fetches = %d, want 2 (re-fetch on unknown kid)", n)
 	}
 
 	// ローテーション前に発行された（古い鍵の）ID トークンも、鍵が残っている間は検証できる
+	// en: An ID Token issued before the rotation (with the old key) can also be validated while that key remains
 	if _, err := v.Validate(ctx, signedBy(op, opKeyRS), req); err != nil {
 		t.Fatalf("old key: %v", err)
 	}
@@ -211,6 +224,7 @@ func TestKeyRotation(t *testing.T) {
 // #endregion rotation-test
 
 // でたらめな kid のトークンを大量に送られても、OP に何度も取りに行かない。
+// en: Even if a flood of tokens with random kids is sent, the RP does not repeatedly go to the OP to fetch keys.
 func TestUnknownKidDoesNotAmplifyRequests(t *testing.T) {
 	op, v, clock := setupRotation(t)
 	ctx := context.Background()
@@ -225,9 +239,10 @@ func TestUnknownKidDoesNotAmplifyRequests(t *testing.T) {
 		}
 	}
 	if n := op.JWKSFetches(); n != 1 {
-		t.Fatalf("JWKS fetches = %d, want 1（MinRefreshInterval 内は取り直さない）", n)
+		t.Fatalf("JWKS fetches = %d, want 1 (no re-fetch within MinRefreshInterval)", n)
 	}
 	// 間隔が空けば、知らない kid で再び取り直す
+	// en: Once enough time has passed, an unknown kid triggers a re-fetch again
 	clock.Advance(2 * time.Minute)
 	_, _ = v.Validate(ctx, signedBy(op, fakeop.NewKey("unknown", "ES256")), req)
 	if n := op.JWKSFetches(); n != 2 {
@@ -237,6 +252,8 @@ func TestUnknownKidDoesNotAmplifyRequests(t *testing.T) {
 
 // キャッシュが古くなったら、知っている kid でも取り直す。
 // OP が JWK Set から鍵を外した（失効させた）ことに、いずれ気づけるようにするため。
+// en: When the cache gets old, the keys are re-fetched even for a known kid.
+// en: This is so the RP can eventually notice that the OP removed (revoked) a key from the JWK Set.
 func TestKeySetCacheExpires(t *testing.T) {
 	op, v, clock := setupRotation(t)
 	ctx := context.Background()
@@ -245,11 +262,12 @@ func TestKeySetCacheExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	// OP が古い鍵を残さずに切り替えた（推奨されない運用）
+	// en: The OP switched without keeping the old key (a practice that is not recommended)
 	op.RotateKey(fakeop.NewKey("rs-2", "RS256"), false)
 
-	clock.Advance(2 * time.Hour) // キャッシュの有効期間（1 時間）を過ぎた
+	clock.Advance(2 * time.Hour) // キャッシュの有効期間（1 時間）を過ぎた // en: past the cache lifetime (1 hour)
 	if _, err := v.Validate(ctx, signedBy(op, opKeyRS), req); !errors.Is(err, jose.ErrNoMatchingKey) {
-		t.Fatalf("err = %v, want ErrNoMatchingKey（JWK Set から消えた鍵の署名は受け入れない）", err)
+		t.Fatalf("err = %v, want ErrNoMatchingKey (a signature by a key removed from the JWK Set is not accepted)", err)
 	}
 	if n := op.JWKSFetches(); n != 2 {
 		t.Fatalf("JWKS fetches = %d, want 2", n)
@@ -257,6 +275,7 @@ func TestKeySetCacheExpires(t *testing.T) {
 }
 
 // NewValidator は、OP が "none" や HS256 を宣言していても、それらを許可リストに入れない。
+// en: NewValidator does not put "none" or HS256 on the allow list even if the OP declares them.
 func TestNewValidatorAlgs(t *testing.T) {
 	md := &ProviderMetadata{
 		Issuer:                           "https://op.example",
