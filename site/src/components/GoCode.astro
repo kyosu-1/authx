@@ -25,7 +25,7 @@ const href = `https://github.com/kyosu-1/authx/blob/main/${file}#L${startLine}-L
 
 <div class="go-code">
 	<Code code={code} lang="go" title={title ?? file} mark={mark as any} />
-	<a class="go-code__src" href={href} target="_blank" rel="noopener noreferrer">GitHub で全体を見る ↗</a>
+	<a class="go-code__src" href={href} target="_blank" rel="noopener noreferrer">{Astro.locals.t('authx.goCode.viewOnGitHub')}</a>
 </div>
 
 <style>

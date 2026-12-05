@@ -60,7 +60,7 @@ export const specs = {
 	rfc9728: rfc(9728, 'OAuth 2.0 Protected Resource Metadata', 'oauth'),
 	'oauth-2.1': {
 		label: 'OAuth 2.1 (draft)',
-		title: 'The OAuth 2.1 Authorization Framework (Internet-Draft, -17 時点)',
+		title: 'The OAuth 2.1 Authorization Framework (Internet-Draft, as of -17)',
 		url: 'https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/',
 		org: 'IETF',
 		status: 'draft',
@@ -82,7 +82,7 @@ export const specs = {
 	// RFC と同じ `#section-<sec>` 形式のアンカーを持つ。
 	'oauth-2.1-17': {
 		label: 'OAuth 2.1 draft-17',
-		title: 'The OAuth 2.1 Authorization Framework (draft-ietf-oauth-v2-1-17, 2026-10-31, 策定中)',
+		title: 'The OAuth 2.1 Authorization Framework (draft-ietf-oauth-v2-1-17, 2026-10-31, in progress)',
 		url: 'https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-17',
 		org: 'IETF',
 		status: 'draft',
@@ -103,7 +103,7 @@ export const specs = {
 	rfc9901: rfc(9901, 'Selective Disclosure for JSON Web Tokens (SD-JWT)', 'jose'),
 	'rfc8725bis': {
 		label: 'RFC 8725bis (draft)',
-		title: 'JSON Web Token Best Current Practices (draft-ietf-oauth-rfc8725bis-10、RFC Editor キュー中)',
+		title: 'JSON Web Token Best Current Practices (draft-ietf-oauth-rfc8725bis-10, in the RFC Editor queue)',
 		url: 'https://datatracker.ietf.org/doc/draft-ietf-oauth-rfc8725bis/',
 		org: 'IETF',
 		status: 'draft',
@@ -112,7 +112,7 @@ export const specs = {
 	},
 	'jose-deprecate-none-rsa15': {
 		label: 'JOSE: Deprecate none and RSA1_5 (draft)',
-		title: "JOSE: Deprecate 'none' and 'RSA1_5' (draft-ietf-jose-deprecate-none-rsa15-08、RFC Editor キュー中)",
+		title: "JOSE: Deprecate 'none' and 'RSA1_5' (draft-ietf-jose-deprecate-none-rsa15-08, in the RFC Editor queue)",
 		url: 'https://datatracker.ietf.org/doc/draft-ietf-jose-deprecate-none-rsa15/',
 		org: 'IETF',
 		status: 'draft',
@@ -200,7 +200,7 @@ export const specs = {
 	rfc6265: rfc(6265, 'HTTP State Management Mechanism (Cookies)', 'other'),
 	'rfc6265bis': {
 		label: 'RFC 6265bis (draft)',
-		title: 'Cookies: HTTP State Management Mechanism（RFC 6265 の改訂版。RFC Editor キュー中）',
+		title: 'Cookies: HTTP State Management Mechanism (revision of RFC 6265; in the RFC Editor queue)',
 		url: 'https://datatracker.ietf.org/doc/draft-ietf-httpbis-rfc6265bis/',
 		org: 'IETF',
 		status: 'draft',
@@ -232,12 +232,3 @@ export function specHref(id: string, opts: { sec?: string; anchor?: string } = {
 	}
 	return entry.url;
 }
-
-export const statusLabel: Record<SpecStatus, string> = {
-	standard: 'Proposed Standard / Internet Standard',
-	bcp: 'Best Current Practice',
-	informational: 'Informational',
-	draft: '策定中（Internet-Draft）',
-	final: 'Final',
-	recommendation: 'W3C 勧告',
-};

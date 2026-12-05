@@ -16,11 +16,7 @@ const specList = (data.specs ?? []).map((id) => ({ id, entry: getSpec(id), href:
 const verified = data.verified
 	? data.verified.toISOString().slice(0, 10)
 	: undefined;
-const audienceLabel = {
-	client: '使う側（アプリ開発者）',
-	server: '作る側（認可サーバー / IdP 設計者）',
-	both: '使う側・作る側の両方',
-}[data.audience ?? 'both'];
+const audienceLabel = Astro.locals.t(`authx.audience.${data.audience ?? 'both'}`);
 const show = data.template !== 'splash' && (specList.length > 0 || verified || data.audience);
 ---
 
@@ -30,13 +26,13 @@ const show = data.template !== 'splash' && (specList.length > 0 || verified || d
 		<div class="page-meta not-content">
 			{data.audience && (
 				<div class="page-meta__row">
-					<span class="page-meta__key">想定読者</span>
+					<span class="page-meta__key">{Astro.locals.t('authx.pageMeta.audience')}</span>
 					<span>{audienceLabel}</span>
 				</div>
 			)}
 			{specList.length > 0 && (
 				<div class="page-meta__row">
-					<span class="page-meta__key">根拠とする仕様</span>
+					<span class="page-meta__key">{Astro.locals.t('authx.pageMeta.specs')}</span>
 					<ul class="page-meta__specs">
 						{specList.map((s) => (
 							<li>
@@ -50,7 +46,7 @@ const show = data.template !== 'splash' && (specList.length > 0 || verified || d
 			)}
 			{verified && (
 				<div class="page-meta__row">
-					<span class="page-meta__key">仕様との照合日</span>
+					<span class="page-meta__key">{Astro.locals.t('authx.pageMeta.verified')}</span>
 					<time datetime={verified}>{verified}</time>
 				</div>
 			)}

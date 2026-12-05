@@ -1,0 +1,20 @@
+{
+	"authx.pageMeta.audience": "想定読者",
+	"authx.pageMeta.specs": "根拠とする仕様",
+	"authx.pageMeta.verified": "仕様との照合日",
+	"authx.audience.client": "使う側（アプリ開発者）",
+	"authx.audience.server": "作る側（認可サーバー / IdP 設計者）",
+	"authx.audience.both": "使う側・作る側の両方",
+	"authx.specTable.spec": "仕様",
+	"authx.specTable.title": "名称",
+	"authx.specTable.org": "策定",
+	"authx.specTable.status": "ステータス",
+	"authx.specTable.other": "その他",
+	"authx.status.standard": "Proposed Standard / Internet Standard",
+	"authx.status.bcp": "Best Current Practice",
+	"authx.status.informational": "Informational",
+	"authx.status.draft": "策定中（Internet-Draft）",
+	"authx.status.final": "Final",
+	"authx.status.recommendation": "W3C 勧告",
+	"authx.goCode.viewOnGitHub": "GitHub で全体を見る ↗"
+}

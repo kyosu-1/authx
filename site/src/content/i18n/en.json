@@ -1,0 +1,20 @@
+{
+	"authx.pageMeta.audience": "Audience",
+	"authx.pageMeta.specs": "Specifications",
+	"authx.pageMeta.verified": "Checked against specs",
+	"authx.audience.client": "Consumers (app developers)",
+	"authx.audience.server": "Builders (authorization server / IdP designers)",
+	"authx.audience.both": "Both consumers and builders",
+	"authx.specTable.spec": "Spec",
+	"authx.specTable.title": "Title",
+	"authx.specTable.org": "Organization",
+	"authx.specTable.status": "Status",
+	"authx.specTable.other": "Other",
+	"authx.status.standard": "Proposed Standard / Internet Standard",
+	"authx.status.bcp": "Best Current Practice",
+	"authx.status.informational": "Informational",
+	"authx.status.draft": "In progress (Internet-Draft)",
+	"authx.status.final": "Final",
+	"authx.status.recommendation": "W3C Recommendation",
+	"authx.goCode.viewOnGitHub": "View the full source on GitHub ↗"
+}
