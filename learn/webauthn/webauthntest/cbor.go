@@ -4,8 +4,11 @@ import "slices"
 
 // 最小限の CBOR エンコーダ（RFC 8949）。引数や長さは常に最短の形で書く。
 // map のキーの並べ替えはしないので、呼び出し側が CTAP2 canonical CBOR の順で渡す。
+// en: A minimal CBOR encoder (RFC 8949). Arguments and lengths are always written in the shortest form.
+// en: It does not sort map keys, so the caller passes them in CTAP2 canonical CBOR order.
 
 // head は初期バイトと引数を最短形で符号化する（RFC 8949 §3）。
+// en: head encodes the initial byte and argument in the shortest form (RFC 8949 §3).
 func head(major byte, n uint64) []byte {
 	m := major << 5
 	switch {
@@ -26,6 +29,7 @@ func head(major byte, n uint64) []byte {
 func unsigned(n uint64) []byte { return head(0, n) }
 
 // negative は負の整数 n（n < 0）を符号化する。値 -1-arg（RFC 8949 §3.1）。
+// en: negative encodes a negative integer n (n < 0). The value is -1-arg (RFC 8949 §3.1).
 func negative(n int64) []byte { return head(1, uint64(-1-n)) }
 
 func byteString(b []byte) []byte { return append(head(2, uint64(len(b))), b...) }

@@ -12,7 +12,7 @@ const (
 	testOrigin = "https://example.org"
 )
 
-var testUser = []byte{0x8f, 0x3a, 0x11, 0x42, 0x9c, 0x00, 0x7e, 0x55} // ランダムなユーザーハンドルの代わり
+var testUser = []byte{0x8f, 0x3a, 0x11, 0x42, 0x9c, 0x00, 0x7e, 0x55} // ランダムなユーザーハンドルの代わり // en: in place of a random user handle
 
 func goodCeremony(challenge []byte) webauthntest.Ceremony {
 	return webauthntest.Ceremony{
@@ -69,6 +69,7 @@ func asOptions(challenge []byte, rec *CredentialRecord) AssertionOptions {
 }
 
 // register は正しい登録を 1 回行ってレコードを返す。
+// en: register performs one correct registration and returns the record.
 func register(t *testing.T, a *webauthntest.Authenticator) *CredentialRecord {
 	t.Helper()
 	ch := []byte("registration-challenge-32-bytes!")
@@ -91,16 +92,16 @@ func TestRegistrationRejects(t *testing.T) {
 		modify func(*webauthntest.Ceremony, *RegistrationOptions)
 		want   error
 	}{
-		{"wrong origin（フィッシングサイトで実行された）", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
+		{"wrong origin (executed on a phishing site)", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
 			c.Origin = "https://example.org.evil.test"
 		}, ErrOriginMismatch},
-		{"wrong challenge（別のセレモニーの応答を使い回した）", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
+		{"wrong challenge (reused a response from another ceremony)", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
 			c.Challenge = []byte("another-challenge-another-challe")
 		}, ErrChallengeMismatch},
-		{"wrong type（認証の応答を登録に流用した）", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
+		{"wrong type (reused an authentication response for registration)", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
 			c.Type = "webauthn.get"
 		}, ErrClientDataType},
-		{"wrong rpIdHash（別の RP ID 用のクレデンシャル）", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
+		{"wrong rpIdHash (credential for a different RP ID)", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
 			c.RPID = "evil.test"
 		}, ErrRPIDHashMismatch},
 		{"UP missing", func(c *webauthntest.Ceremony, _ *RegistrationOptions) {
@@ -140,6 +141,7 @@ func TestRegistrationRejects(t *testing.T) {
 
 func TestRegistrationConditionalSkipsUP(t *testing.T) {
 	// §7.1 手順 15: conditional mediation（自動でのパスキー作成）では UP の確認を省く
+	// en: §7.1 step 15: with conditional mediation (automatic passkey creation), the UP check is skipped
 	ch := []byte("registration-challenge-32-bytes!")
 	c := goodCeremony(ch)
 	c.UserPresent = false
@@ -156,6 +158,7 @@ func TestRegistrationConditionalSkipsUP(t *testing.T) {
 
 func TestRegistrationInvalidBackupFlags(t *testing.T) {
 	// §7.1 手順 17: BE=0, BS=1 は許されない組み合わせ
+	// en: §7.1 step 17: BE=0 with BS=1 is a combination that is not allowed
 	ch := []byte("registration-challenge-32-bytes!")
 	a := &webauthntest.Authenticator{BackupState: true}
 	r, err := a.Create(goodCeremony(ch), testUser)
@@ -183,17 +186,17 @@ func TestAssertionRejects(t *testing.T) {
 	ch := []byte("authentication-challenge-32bytes")
 	tests := []struct {
 		name   string
-		before func(*webauthntest.Ceremony, *AssertionOptions) // 応答を作る前に変える
-		after  func(*AssertionResponse)                        // 応答を作った後に改ざんする
+		before func(*webauthntest.Ceremony, *AssertionOptions) // 応答を作る前に変える // en: change before creating the response
+		after  func(*AssertionResponse)                        // 応答を作った後に改ざんする // en: tamper with the response after creating it
 		want   error
 	}{
 		{"wrong origin", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
 			c.Origin = "https://login.example.org"
 		}, nil, ErrOriginMismatch},
-		{"wrong challenge（リプレイ）", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
+		{"wrong challenge (replay)", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
 			c.Challenge = []byte("old-challenge-from-last-week-!!!")
 		}, nil, ErrChallengeMismatch},
-		{"wrong type（登録の応答を認証に流用した）", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
+		{"wrong type (reused a registration response for authentication)", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
 			c.Type = "webauthn.create"
 		}, nil, ErrClientDataType},
 		{"wrong rpIdHash", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
@@ -209,7 +212,7 @@ func TestAssertionRejects(t *testing.T) {
 		{"tampered signature", nil, func(r *AssertionResponse) {
 			r.Signature[len(r.Signature)-1] ^= 0x01
 		}, ErrSignature},
-		{"tampered authenticator data（UV を後から立てた）", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
+		{"tampered authenticator data (UV set afterward)", func(c *webauthntest.Ceremony, _ *AssertionOptions) {
 			c.UserVerified = false
 		}, func(r *AssertionResponse) {
 			r.AuthenticatorData[32] |= byte(FlagUV)
@@ -263,6 +266,7 @@ func TestAssertionCounter(t *testing.T) {
 	rec := register(t, a)
 
 	// 1 回目: カウンタ 0 → 1。正常
+	// en: First time: counter 0 -> 1. Normal
 	as, err := a.Get(goodCeremony(ch), rec.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +278,8 @@ func TestAssertionCounter(t *testing.T) {
 	rec = res.Record
 
 	// クローンされた認証器を模倣: カウンタを巻き戻す
-	a.SetSignCount(rec.ID, 0) // 次の Get で 1 になる = 記録済みの 1 以下
+	// en: Imitate a cloned authenticator: roll the counter back
+	a.SetSignCount(rec.ID, 0) // 次の Get で 1 になる = 記録済みの 1 以下 // en: the next Get gives 1 = not more than the recorded 1
 	as, err = a.Get(goodCeremony(ch), rec.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -292,6 +297,7 @@ func TestAssertionCounter(t *testing.T) {
 
 func TestAssertionZeroCounter(t *testing.T) {
 	// カウンタ非対応（常に 0）の認証器では、比較自体をしない（§7.2 手順 22）
+	// en: An authenticator without counter support (always 0) is not compared at all (§7.2 step 22)
 	ch := []byte("authentication-challenge-32bytes")
 	a := &webauthntest.Authenticator{BackupEligible: true, BackupState: true}
 	rec := register(t, a)
@@ -317,6 +323,7 @@ func TestAssertionBackupState(t *testing.T) {
 		t.Fatal("BS should be 0 at registration")
 	}
 	// その後バックアップされた（BS 0 → 1）。§7.2 手順 24.2 でレコードを更新する
+	// en: Then it was backed up (BS 0 -> 1). The record is updated in §7.2 step 24.2
 	a.BackupState = true
 	as, err := a.Get(goodCeremony(ch), rec.ID)
 	if err != nil {
@@ -328,6 +335,7 @@ func TestAssertionBackupState(t *testing.T) {
 	}
 
 	// BE は変わらないはず。変わっていたら拒否（§7.2 手順 19）
+	// en: BE should not change. If it changed, reject (§7.2 step 19)
 	a.BackupEligible = false
 	a.BackupState = false
 	as, err = a.Get(goodCeremony(ch), rec.ID)
@@ -352,11 +360,12 @@ func TestAssertionUVInitialization(t *testing.T) {
 	if err != nil || rec.UVInitialized {
 		t.Fatalf("rec=%+v err=%v", rec, err)
 	}
-	as, err := a.Get(goodCeremony(ch), rec.ID) // 今回は UV あり
+	as, err := a.Get(goodCeremony(ch), rec.ID) // 今回は UV あり // en: this time with UV
 	if err != nil {
 		t.Fatal(err)
 	}
 	// 追加の認可なしでは uvInitialized を true にしない（§7.2 手順 24.3）
+	// en: Without additional authorization, uvInitialized is not set to true (§7.2 step 24.3)
 	res, err := VerifyAssertion(asResponse(as), asOptions(ch, rec))
 	if err != nil || res.Record.UVInitialized {
 		t.Fatalf("res=%+v err=%v", res, err)

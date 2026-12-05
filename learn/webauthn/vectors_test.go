@@ -12,18 +12,21 @@ import (
 )
 
 // testVector は §16 の 1 つのテストケース（例: 16.2 ES256 Credential with No Attestation）。
+// en: testVector is one test case of §16 (for example, 16.2 ES256 Credential with No Attestation).
 type testVector struct {
 	anchor string
 	title  string
-	reg    map[string][]byte // Registration: の値
-	auth   map[string][]byte // Authentication: の値
-	other  map[string][]byte // 16.1 のように見出しのないもの
+	reg    map[string][]byte // Registration: の値 // en: the values under Registration:
+	auth   map[string][]byte // Authentication: の値 // en: the values under Authentication:
+	other  map[string][]byte // 16.1 のように見出しのないもの // en: things without a heading, such as 16.1
 }
 
 var vectorLine = regexp.MustCompile(`^(\w+) = (?:.* = )?h'([0-9a-f]*)'`)
 
 // loadVectors は testdata/webauthn-l3-test-vectors.txt を読む。
 // ファイルは仕様の §16 をそのまま転記したもの。
+// en: loadVectors reads testdata/webauthn-l3-test-vectors.txt.
+// en: The file is §16 of the specification transcribed as it is.
 func loadVectors(t *testing.T) []*testVector {
 	t.Helper()
 	f, err := os.Open("testdata/webauthn-l3-test-vectors.txt")
@@ -78,12 +81,16 @@ func loadVectors(t *testing.T) []*testVector {
 // TestSpecVectors は WebAuthn L3 §16 の公式テストベクタで登録と認証の検証を行う。
 // §16 の前書きによると、すべてのベクタは RP ID "example.org"、origin "https://example.org" を使い、
 // topOrigin を含むものは "https://example.com" を使う。
+// en: TestSpecVectors verifies registration and authentication with the official test vectors of WebAuthn L3 §16.
+// en: According to the preface of §16, all vectors use RP ID "example.org" and origin "https://example.org",
+// en: and those containing topOrigin use "https://example.com".
 func TestSpecVectors(t *testing.T) {
 	vs := loadVectors(t)
 	if len(vs) != 11 {
 		t.Fatalf("loaded %d sections, want 11 (16.1–16.11)", len(vs))
 	}
 	// 16.1: アテステーションのルート証明書
+	// en: 16.1: the root certificate for attestation
 	root, err := x509.ParseCertificate(vs[0].other["attestation_ca_cert"])
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +122,7 @@ func TestSpecVectors(t *testing.T) {
 				RPID:    "example.org",
 				Origins: []string{"https://example.org"},
 				// 16.4 と 16.5 は iframe 内での実行を表すベクタ
+				// en: 16.4 and 16.5 are vectors that represent execution inside an iframe
 				AllowCrossOrigin:     true,
 				TopOrigins:           []string{"https://example.com"},
 				Challenge:            v.reg["challenge"],
@@ -158,6 +166,7 @@ func TestSpecVectors(t *testing.T) {
 				t.Fatalf("VerifyAssertion: %v", err)
 			}
 			// テストベクタの署名カウンタはすべて 0（カウンタ非対応の認証器と同じ扱い）
+			// en: The signature counters in the test vectors are all 0 (treated the same as an authenticator without counter support)
 			if res.CounterRegressed {
 				t.Errorf("counter regression reported for zero counters")
 			}
@@ -168,6 +177,7 @@ func TestSpecVectors(t *testing.T) {
 // #endregion test-vectors
 
 // TestSpecVectorsRejectWrongRP は、同じベクタでも RP ID や origin が違えば拒否されることを確かめる。
+// en: TestSpecVectorsRejectWrongRP checks that even the same vector is rejected if the RP ID or origin differs.
 func TestSpecVectorsRejectWrongRP(t *testing.T) {
 	v := loadVectors(t)[1] // 16.2
 	base := RegistrationOptions{
@@ -215,6 +225,7 @@ func TestSpecVectorsRejectWrongRP(t *testing.T) {
 }
 
 // TestSpecVectorsCrossOriginRejectedByDefault: 16.4 / 16.5 は iframe 埋め込みを想定しない RP では拒否される。
+// en: TestSpecVectorsCrossOriginRejectedByDefault: 16.4 / 16.5 are rejected by an RP that does not expect iframe embedding.
 func TestSpecVectorsCrossOriginRejectedByDefault(t *testing.T) {
 	vs := loadVectors(t)
 	for _, v := range []*testVector{vs[3], vs[4]} {
@@ -237,6 +248,7 @@ func TestSpecVectorsCrossOriginRejectedByDefault(t *testing.T) {
 }
 
 // TestSpecVectorPackedUntrustedRoot: x5c 付きでもルート証明書を信頼していなければ拒否される（§7.1 手順 24）。
+// en: TestSpecVectorPackedUntrustedRoot: even with x5c, it is rejected if the root certificate is not trusted (§7.1 step 24).
 func TestSpecVectorPackedUntrustedRoot(t *testing.T) {
 	v := loadVectors(t)[6] // 16.7
 	_, err := VerifyRegistration(RegistrationResponse{
@@ -248,7 +260,7 @@ func TestSpecVectorPackedUntrustedRoot(t *testing.T) {
 		Origins:                  []string{"https://example.org"},
 		Challenge:                v.reg["challenge"],
 		PubKeyCredParams:         []COSEAlgorithm{AlgES256},
-		TrustAnchors:             x509.NewCertPool(), // 空のプール
+		TrustAnchors:             x509.NewCertPool(), // 空のプール // en: an empty pool
 		IsCredentialIDRegistered: func([]byte) bool { return false },
 	})
 	if !isErr(err, ErrAttestationNotTrusted) {

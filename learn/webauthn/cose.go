@@ -14,40 +14,47 @@ import (
 )
 
 // ErrCOSEKey は COSE_Key が不正、または対応していない形式だったことを表す。
+// en: ErrCOSEKey means the COSE_Key is invalid, or is in a form that is not supported.
 var ErrCOSEKey = errors.New("webauthn: invalid or unsupported COSE key")
 
 // ErrSignature は署名検証に失敗したことを表す。
+// en: ErrSignature means signature verification failed.
 var ErrSignature = errors.New("webauthn: signature verification failed")
 
 // #region cose-alg
 // COSEAlgorithm は COSE のアルゴリズム識別子（§5.8.5 COSEAlgorithmIdentifier）。
 // 値は IANA の COSE Algorithms レジストリで決まっている。
+// en: COSEAlgorithm is the COSE algorithm identifier (§5.8.5 COSEAlgorithmIdentifier).
+// en: The values are fixed by the IANA COSE Algorithms registry.
 type COSEAlgorithm int64
 
 const (
-	AlgES256   COSEAlgorithm = -7   // ECDSA w/ SHA-256（RFC 9053 §2.1）。§5.8.5: P-256（crv 1）に限る
-	AlgES384   COSEAlgorithm = -35  // ECDSA w/ SHA-384。§5.8.5: P-384（crv 2）に限る
-	AlgES512   COSEAlgorithm = -36  // ECDSA w/ SHA-512。§5.8.5: P-521（crv 3）に限る
-	AlgEdDSA   COSEAlgorithm = -8   // EdDSA（RFC 9053 §2.2）。§5.8.5: Ed25519（crv 6）に限る
-	AlgEd25519 COSEAlgorithm = -19  // Ed25519（RFC 9864 §2.2）。WebAuthn では -8 + crv 6 と同等の扱い（§5.8.5）
-	AlgRS256   COSEAlgorithm = -257 // RSASSA-PKCS1-v1_5 w/ SHA-256（RFC 8812 §2）
+	AlgES256   COSEAlgorithm = -7   // ECDSA w/ SHA-256（RFC 9053 §2.1）。§5.8.5: P-256（crv 1）に限る // en: ECDSA w/ SHA-256 (RFC 9053 §2.1). §5.8.5: limited to P-256 (crv 1)
+	AlgES384   COSEAlgorithm = -35  // ECDSA w/ SHA-384。§5.8.5: P-384（crv 2）に限る // en: ECDSA w/ SHA-384. §5.8.5: limited to P-384 (crv 2)
+	AlgES512   COSEAlgorithm = -36  // ECDSA w/ SHA-512。§5.8.5: P-521（crv 3）に限る // en: ECDSA w/ SHA-512. §5.8.5: limited to P-521 (crv 3)
+	AlgEdDSA   COSEAlgorithm = -8   // EdDSA（RFC 9053 §2.2）。§5.8.5: Ed25519（crv 6）に限る // en: EdDSA (RFC 9053 §2.2). §5.8.5: limited to Ed25519 (crv 6)
+	AlgEd25519 COSEAlgorithm = -19  // Ed25519（RFC 9864 §2.2）。WebAuthn では -8 + crv 6 と同等の扱い（§5.8.5） // en: Ed25519 (RFC 9864 §2.2). In WebAuthn it is treated the same as -8 + crv 6 (§5.8.5)
+	AlgRS256   COSEAlgorithm = -257 // RSASSA-PKCS1-v1_5 w/ SHA-256（RFC 8812 §2） // en: RSASSA-PKCS1-v1_5 w/ SHA-256 (RFC 8812 §2)
 )
 
 // #endregion cose-alg
 
 // COSE_Key のラベル（RFC 9052 §7.1, RFC 9053 §7.1, RFC 8230 §4）。
+// en: Labels of COSE_Key (RFC 9052 §7.1, RFC 9053 §7.1, RFC 8230 §4).
 const (
 	coseKeyKty = 1
 	coseKeyAlg = 3
 	// 鍵の種類ごとのパラメータ。同じ数値でも kty によって意味が違う
-	coseKeyCrv = -1 // EC2 / OKP: 曲線
-	coseKeyX   = -2 // EC2 / OKP: x 座標（OKP では公開鍵そのもの）
-	coseKeyY   = -3 // EC2: y 座標
+	// en: Parameters for each key type. The same number means something different depending on kty
+	coseKeyCrv = -1 // EC2 / OKP: 曲線 // en: EC2 / OKP: curve
+	coseKeyX   = -2 // EC2 / OKP: x 座標（OKP では公開鍵そのもの） // en: EC2 / OKP: x coordinate (for OKP, the public key itself)
+	coseKeyY   = -3 // EC2: y 座標 // en: EC2: y coordinate
 	coseKeyN   = -1 // RSA: modulus n
 	coseKeyE   = -2 // RSA: public exponent e
 )
 
 // kty の値（RFC 9053 §7, RFC 8230 §4）
+// en: Values of kty (RFC 9053 §7, RFC 8230 §4)
 const (
 	ktyOKP = 1
 	ktyEC2 = 2
@@ -55,6 +62,7 @@ const (
 )
 
 // crv の値（RFC 9053 §7.1 Table 18）
+// en: Values of crv (RFC 9053 §7.1 Table 18)
 const (
 	crvP256    = 1
 	crvP384    = 2
@@ -64,6 +72,7 @@ const (
 
 // #region cose-key
 // PublicKey は COSE_Key から取り出した公開鍵と、そのアルゴリズム。
+// en: PublicKey is the public key taken from a COSE_Key, and its algorithm.
 type PublicKey struct {
 	Alg COSEAlgorithm
 	Key crypto.PublicKey // *ecdsa.PublicKey / *rsa.PublicKey / ed25519.PublicKey
@@ -77,6 +86,14 @@ type PublicKey struct {
 //   - kty と alg で REQUIRED とされているパラメータを含む（MUST）
 //
 // ここでは「知らないラベルがあれば拒否する」ことで 2 つ目の要件を確かめる。
+// en: ParseCOSEKey parses a COSE_Key (CBOR) into a Go public key.
+// en:
+// en: Requirements for credentialPublicKey in §6.5.1:
+// en:   - It MUST contain "alg"
+// en:   - It MUST NOT contain any other OPTIONAL parameters
+// en:   - It MUST contain the parameters that are REQUIRED for kty and alg
+// en:
+// en: Here, the second requirement is checked by "rejecting any label that is not known".
 func ParseCOSEKey(data []byte) (*PublicKey, error) {
 	v, err := decodeCBOR(data)
 	if err != nil {
@@ -122,6 +139,8 @@ func parseEC2(m cborMap, kty int64, alg COSEAlgorithm, wantCrv int64, curve elli
 	}
 	// §5.8.5: ES256 は crv 1（P-256）を使わなければならない（MUST）、など。
 	// RFC 9053 §7.1 も「鍵の種類と曲線が一致しているか確かめなければならない（MUST）」としている。
+	// en: §5.8.5: ES256 MUST use crv 1 (P-256), and so on.
+	// en: RFC 9053 §7.1 also says "it MUST be checked that the key type and the curve match".
 	crv, err := intParam(m, coseKeyCrv)
 	if err != nil {
 		return nil, err
@@ -134,16 +153,19 @@ func parseEC2(m cborMap, kty int64, alg COSEAlgorithm, wantCrv int64, curve elli
 		return nil, err
 	}
 	// §5.8.5: 圧縮形式の点は使ってはならない。y は真偽値（圧縮形式）ではなくバイト列でなければならない
+	// en: §5.8.5: compressed points MUST NOT be used. y MUST be a byte string, not a boolean (the compressed form)
 	y, err := bytesParam(m, coseKeyY)
 	if err != nil {
 		return nil, err
 	}
 	size := (curve.Params().BitSize + 7) / 8
 	// RFC 9053 §7.1.1: x と y は先頭のゼロも含めて曲線の座標長ちょうどで符号化される
+	// en: RFC 9053 §7.1.1: x and y are encoded at exactly the coordinate length of the curve, including leading zeros
 	if len(x) != size || len(y) != size {
 		return nil, fmt.Errorf("%w: coordinate length must be %d bytes", ErrCOSEKey, size)
 	}
 	// ParseUncompressedPublicKey は点が曲線上にあることも確かめる（不正な曲線攻撃の対策）
+	// en: ParseUncompressedPublicKey also checks that the point is on the curve (a defense against invalid-curve attacks)
 	uncompressed := append(append([]byte{0x04}, x...), y...)
 	pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
 	if err != nil {
@@ -163,6 +185,8 @@ func parseOKP(m cborMap, kty int64, alg COSEAlgorithm) (*PublicKey, error) {
 	}
 	// §5.8.5: EdDSA（-8）は crv 6（Ed25519）を使わなければならない（MUST）。
 	// -19 は定義上 Ed25519 専用（RFC 9864 §2.2）だが、鍵の表現は従来どおり crv を持つ（RFC 9864 §5）。
+	// en: §5.8.5: EdDSA (-8) MUST use crv 6 (Ed25519).
+	// en: -19 is by definition for Ed25519 only (RFC 9864 §2.2), but the key representation still carries crv as before (RFC 9864 §5).
 	crv, err := intParam(m, coseKeyCrv)
 	if err != nil {
 		return nil, err
@@ -205,6 +229,7 @@ func parseRSA(m cborMap, kty int64) (*PublicKey, error) {
 	pub := &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exp}
 	if pub.N.BitLen() < 2048 {
 		// RFC 8812 §2: RS256 では 2048 ビット以上の鍵を使わなければならない（MUST）
+		// en: RFC 8812 §2: RS256 MUST use a key of 2048 bits or more
 		return nil, fmt.Errorf("%w: RSA modulus too small (%d bits)", ErrCOSEKey, pub.N.BitLen())
 	}
 	return &PublicKey{Alg: AlgRS256, Key: pub}, nil
@@ -216,6 +241,12 @@ func parseRSA(m cborMap, kty int64) (*PublicKey, error) {
 //   - ECDSA: ASN.1 DER の Ecdsa-Sig-Value（r と s の単純な連結ではない）
 //   - RS256: RSASSA-PKCS1-v1_5（RFC 8017 §8.2）。署名値はそのままのバイト列
 //   - Ed25519: RFC 8032 の 64 バイトの署名
+//
+// en: Verify verifies the signature sig over msg.
+// en: The signature format follows §6.5.5 Signature Formats for Packed Attestation, FIDO U2F Attestation, and Assertion Signatures.
+// en:   - ECDSA: ASN.1 DER Ecdsa-Sig-Value (not a simple concatenation of r and s)
+// en:   - RS256: RSASSA-PKCS1-v1_5 (RFC 8017 §8.2). The signature value is the bytes as they are
+// en:   - Ed25519: the 64-byte signature of RFC 8032
 func (k *PublicKey) Verify(msg, sig []byte) error {
 	ok := false
 	switch pub := k.Key.(type) {
@@ -272,6 +303,7 @@ func bytesParam(m cborMap, label int64) ([]byte, error) {
 }
 
 // onlyLabels は m のキーが allowed のどれかであることを確かめる。
+// en: onlyLabels checks that every key of m is one of allowed.
 func onlyLabels(m cborMap, allowed ...int64) error {
 	for _, k := range m.keys {
 		ki, ok := k.(int64)
