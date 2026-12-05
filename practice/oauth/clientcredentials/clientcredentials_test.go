@@ -20,16 +20,17 @@ import (
 
 const (
 	testClientID     = "billing-batch"
-	testClientSecret = "s3cr:et/+" // ':' や '/' を含めて Basic 認証のエンコードを確かめる
+	testClientSecret = "s3cr:et/+" // ':' や '/' を含めて Basic 認証のエンコードを確かめる // en: include ':' and '/' to check the Basic authentication encoding
 	testResource     = "https://api.example.com/"
 )
 
 // fakeAS は client credentials grant に応答する偽の認可サーバー。
+// en: fakeAS is a fake authorization server that responds to the client credentials grant.
 type fakeAS struct {
 	t         *testing.T
-	expiresIn int    // 0 なら expires_in を返さない
-	failWith  string // 空でなければこのエラーコードを返す
-	status    int    // failWith のときのステータス
+	expiresIn int    // 0 なら expires_in を返さない // en: if 0, expires_in is not returned
+	failWith  string // 空でなければこのエラーコードを返す // en: if not empty, return this error code
+	status    int    // failWith のときのステータス // en: the status used with failWith
 
 	issued   atomic.Int32
 	mu       sync.Mutex
@@ -47,6 +48,7 @@ func (as *fakeAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	// client_secret_basic: ID とシークレットは form-urlencode されている（RFC 6749 §2.3.1）
+	// en: client_secret_basic: the ID and secret are form-urlencoded (RFC 6749 §2.3.1)
 	user, pass, ok := r.BasicAuth()
 	id, _ := url.QueryUnescape(user)
 	secret, _ := url.QueryUnescape(pass)
@@ -76,6 +78,8 @@ func (as *fakeAS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // fakeAPI はアクセストークンを検証する偽のリソースサーバー。
 // revoked に入っているトークンは invalid_token として拒否する。
+// en: fakeAPI is a fake resource server that validates access tokens.
+// en: Tokens in revoked are rejected as invalid_token.
 type fakeAPI struct {
 	mu      sync.Mutex
 	revoked map[string]bool
@@ -131,6 +135,7 @@ func get(t *testing.T, c *Client, u string) *http.Response {
 
 // #region cache-test
 // 同じ Client を使い回せば、トークンは期限まで再利用される。
+// en: If the same Client is reused, the token is reused until it expires.
 func TestTokenIsCachedAndReused(t *testing.T) {
 	as := &fakeAS{expiresIn: 3600}
 	c, _, apiURL := setup(t, as)
@@ -146,6 +151,8 @@ func TestTokenIsCachedAndReused(t *testing.T) {
 
 // アンチパターン: cfg.Token(ctx) を呼ぶたびに TokenSource が新しく作られるので、
 // キャッシュが効かず毎回トークンエンドポイントを叩く。
+// en: Anti-pattern: every call to cfg.Token(ctx) creates a new TokenSource,
+// en: so the cache has no effect and the token endpoint is hit every time.
 func TestCallingConfigTokenEveryTimeDefeatsCaching(t *testing.T) {
 	as := &fakeAS{expiresIn: 3600}
 	c, _, _ := setup(t, as)
@@ -172,7 +179,7 @@ func TestTokenRequestParameters(t *testing.T) {
 	if f.Get("grant_type") != "client_credentials" {
 		t.Errorf("grant_type = %q", f.Get("grant_type"))
 	}
-	if f.Get("scope") != "invoices.read invoices.write" { // スペース区切り（RFC 6749 §3.3）
+	if f.Get("scope") != "invoices.read invoices.write" { // スペース区切り（RFC 6749 §3.3） // en: space-separated (RFC 6749 §3.3)
 		t.Errorf("scope = %q", f.Get("scope"))
 	}
 	if f.Get("resource") != testResource { // RFC 8707 §2
@@ -208,6 +215,7 @@ func TestConcurrentRequestsShareOneToken(t *testing.T) {
 
 func TestTokenIsRefetchedWhenExpiring(t *testing.T) {
 	// expires_in=20 秒は、30 秒前倒しの判定では最初から「期限切れ間近」になる
+	// en: expires_in=20 seconds is "about to expire" from the start under the 30-second early-expiry rule
 	as := &fakeAS{expiresIn: 20}
 	c, _, apiURL := setup(t, as)
 	get(t, c, apiURL)
@@ -220,13 +228,15 @@ func TestTokenIsRefetchedWhenExpiring(t *testing.T) {
 // #region invalid-token-test
 // 認可サーバーが expires_in を返さないと、x/oauth2 はトークンを「期限なし」とみなして
 // 使い続ける。API 側で無効になったトークンは 401 invalid_token を受けて取り直す。
+// en: If the authorization server does not return expires_in, x/oauth2 treats the token as "never expiring"
+// en: and keeps using it. A token that became invalid on the API side is re-obtained after receiving 401 invalid_token.
 func TestInvalidTokenTriggersOneRefetchAndRetry(t *testing.T) {
-	as := &fakeAS{} // expires_in なし
+	as := &fakeAS{} // expires_in なし // en: no expires_in
 	c, api, apiURL := setup(t, as)
 	get(t, c, apiURL)
 
 	api.mu.Lock()
-	api.revoked["at-1"] = true // 期限前に取り消された
+	api.revoked["at-1"] = true // 期限前に取り消された // en: revoked before it expired
 	api.mu.Unlock()
 
 	req, _ := http.NewRequest(http.MethodPost, apiURL+"/invoices", strings.NewReader(`{"amount":100}`))
@@ -291,6 +301,7 @@ func TestTokenErrors(t *testing.T) {
 			}
 			c := New(NewConfig(Settings{TokenURL: srv.URL, ClientID: testClientID, ClientSecret: secret}), nil)
 			// トークン取得に失敗するので、API へのリクエストは送られない
+			// en: Token acquisition fails, so no request is sent to the API
 			req, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:1/unused", nil)
 			_, err := c.Do(req)
 			if err == nil {

@@ -42,6 +42,7 @@ func newEnv(t *testing.T) *testEnv {
 }
 
 // newBrowser は Cookie を保持する HTTP クライアント（別のブラウザを表す）。
+// en: newBrowser is an HTTP client that keeps cookies (it represents a separate browser).
 func newBrowser(ts *httptest.Server) *http.Client {
 	jar, _ := cookiejar.New(nil)
 	c := ts.Client()
@@ -61,6 +62,7 @@ func (e *testEnv) post(c *http.Client, path string, body []byte) (int, []byte) {
 }
 
 // options はサーバーが返した {"publicKey": {...}, "mediation": ...} の必要な部分。
+// en: options is the needed part of {"publicKey": {...}, "mediation": ...} returned by the server.
 type options struct {
 	PublicKey struct {
 		Challenge string `json:"challenge"`
@@ -101,6 +103,7 @@ func ceremonyFor(challenge []byte) webauthntest.Ceremony {
 }
 
 // signUp はユーザー名 name でパスキーを作って登録する。
+// en: signUp creates and registers a passkey with the user name name.
 func (e *testEnv) signUp(c *http.Client, a *webauthntest.Authenticator, name string) *webauthntest.Registration {
 	e.t.Helper()
 	status, body := e.post(c, "/passkey/register/begin", []byte(`{"username":"`+name+`"}`))
@@ -120,6 +123,7 @@ func (e *testEnv) signUp(c *http.Client, a *webauthntest.Authenticator, name str
 }
 
 // login はパスキーでログインし、ステータスコードと送った応答を返す。
+// en: login logs in with a passkey and returns the status code and the response that was sent.
 func (e *testEnv) login(c *http.Client, a *webauthntest.Authenticator, credID []byte, modify func(*webauthntest.Ceremony)) (int, []byte) {
 	e.t.Helper()
 	status, body := e.post(c, "/passkey/login/begin?mediation=conditional", nil)
@@ -158,13 +162,14 @@ func (e *testEnv) whoami(c *http.Client) string {
 // #region test-flow
 func TestSignUpAndConditionalLogin(t *testing.T) {
 	e := newEnv(t)
-	a := &webauthntest.Authenticator{BackupEligible: true, BackupState: true} // 同期パスキーを模倣
+	a := &webauthntest.Authenticator{BackupEligible: true, BackupState: true} // 同期パスキーを模倣 // en: imitates a synced passkey
 	reg := e.signUp(e.client, a, "alice")
 	if got := e.whoami(e.client); got != "alice" {
 		t.Fatalf("after sign-up: whoami = %q", got)
 	}
 
 	// 別のブラウザから、ユーザー名を入力せずにパスキーでログイン
+	// en: Log in from another browser with a passkey, without entering a user name
 	b := newBrowser(e.ts)
 	status, body := e.post(b, "/passkey/login/begin?mediation=conditional", nil)
 	if status != http.StatusOK {
@@ -187,6 +192,7 @@ func TestSignUpAndConditionalLogin(t *testing.T) {
 	}
 
 	// 同じ応答をもう一度送っても受け付けない（challenge は 1 回限り）
+	// en: Sending the same response again is not accepted (the challenge is one-time)
 	if status, _ := e.post(b, "/passkey/login/finish", js); status == http.StatusOK {
 		t.Error("replayed assertion was accepted")
 	}
@@ -202,6 +208,7 @@ func TestUserHandleIsRandom(t *testing.T) {
 	}
 	id := b64(t, decodeOptions(t, body).PublicKey.User.ID)
 	// §5.4.3: user.id に個人情報を含めてはならない。§14.6.1: 64 バイトのランダム値を推奨
+	// en: §5.4.3: user.id MUST NOT contain personal information. §14.6.1: a random value of 64 bytes is RECOMMENDED
 	if len(id) != 64 || bytes.Contains(id, []byte("alice")) {
 		t.Errorf("user.id = %x", id)
 	}
@@ -239,6 +246,7 @@ func TestLoginWithoutCeremonyCookie(t *testing.T) {
 	a := &webauthntest.Authenticator{}
 	reg := e.signUp(e.client, a, "alice")
 	// 攻撃者のブラウザで begin し、その challenge で作った応答を、begin していない別のブラウザから送る
+	// en: Begin in the attacker's browser, and send the response made with that challenge from another browser that has not begun
 	_, js := e.login(newBrowser(e.ts), a, reg.CredentialID, nil)
 	if status, _ := e.post(newBrowser(e.ts), "/passkey/login/finish", js); status != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", status)
@@ -251,6 +259,7 @@ func TestCeremonyExpires(t *testing.T) {
 	reg := e.signUp(e.client, a, "alice")
 	b := newBrowser(e.ts)
 	// begin の後、finish の前に時計を進める
+	// en: Advance the clock after begin and before finish
 	status, _ := e.login(b, a, reg.CredentialID, func(*webauthntest.Ceremony) {
 		e.srv.mu.Lock()
 		e.srv.now = func() time.Time { return time.Now().Add(ceremonyTTL + time.Second) }
@@ -263,6 +272,7 @@ func TestCeremonyExpires(t *testing.T) {
 
 // #region test-duplicate
 // §7.1 手順 26: 他人のクレデンシャル ID を自分のアカウントに登録させない。
+// en: §7.1 step 26: do not let someone register another user's credential ID to their own account.
 func TestDuplicateCredentialIDRejected(t *testing.T) {
 	e := newEnv(t)
 	victim := e.signUp(e.client, &webauthntest.Authenticator{}, "alice")
@@ -297,6 +307,7 @@ func TestCloneWarning(t *testing.T) {
 		t.Fatalf("second login: %d", status)
 	}
 	// クローンを模倣: カウンタを巻き戻す（次は 1 になり、記録済みの 2 以下）
+	// en: Imitate a clone: roll the counter back (the next one will be 1, which is at or below the recorded 2)
 	a.SetSignCount(reg.CredentialID, 0)
 	if status, _ := e.login(newBrowser(e.ts), a, reg.CredentialID, nil); status != http.StatusForbidden {
 		t.Errorf("status = %d, want 403", status)
@@ -305,6 +316,7 @@ func TestCloneWarning(t *testing.T) {
 
 func TestSyncedPasskeyZeroCounter(t *testing.T) {
 	// カウンタが常に 0 の認証器（同期パスキーに多い）では、何度ログインしても警告にならない
+	// en: With an authenticator whose counter is always 0 (common with synced passkeys), logging in many times never raises a warning
 	e := newEnv(t)
 	a := &webauthntest.Authenticator{BackupEligible: true, BackupState: true}
 	reg := e.signUp(e.client, a, "alice")
@@ -319,6 +331,7 @@ func TestAddSecondPasskeyUsesExcludeCredentials(t *testing.T) {
 	e := newEnv(t)
 	reg := e.signUp(e.client, &webauthntest.Authenticator{}, "alice")
 	// ログイン済みのブラウザで begin すると、既存のパスキーが excludeCredentials に入る
+	// en: When begin is called in a logged-in browser, the existing passkeys go into excludeCredentials
 	status, body := e.post(e.client, "/passkey/register/begin", []byte(`{}`))
 	if status != http.StatusOK {
 		t.Fatalf("status = %d %s", status, body)
@@ -329,6 +342,7 @@ func TestAddSecondPasskeyUsesExcludeCredentials(t *testing.T) {
 		t.Errorf("excludeCredentials = %+v", o.PublicKey.ExcludeCredentials)
 	}
 	// 2 つ目のパスキー（別の認証器）を登録して、どちらでもログインできる
+	// en: Register a second passkey (another authenticator), and log in with either
 	second := &webauthntest.Authenticator{}
 	r2, err := second.Create(ceremonyFor(b64(t, o.PublicKey.Challenge)), b64(t, o.PublicKey.User.ID))
 	if err != nil {

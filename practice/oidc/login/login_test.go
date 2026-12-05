@@ -28,6 +28,7 @@ var (
 )
 
 // testEnv は偽の OP と、それを使うアプリと、ブラウザ役の HTTP クライアント。
+// en: testEnv is a fake OP, the app that uses it, and an HTTP client acting as the browser.
 type testEnv struct {
 	op      *fakeop.OP
 	app     *App
@@ -51,7 +52,7 @@ func setup(t *testing.T) *testEnv {
 		ClientSecret:          clientSecret,
 		RedirectURL:           appSrv.URL + "/callback",
 		PostLogoutRedirectURL: appSrv.URL + "/",
-		HTTPClient:            op.Client(), // テスト用の OP の TLS 証明書を信頼するクライアント
+		HTTPClient:            op.Client(), // テスト用の OP の TLS 証明書を信頼するクライアント // en: a client that trusts the TLS certificate of the test OP
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +65,7 @@ func setup(t *testing.T) *testEnv {
 }
 
 // login はブラウザで /login を開き、OP を経由してアプリに戻ってくるまでリダイレクトをたどる。
+// en: login opens /login in the browser and follows the redirects through the OP until it returns to the app.
 func (e *testEnv) login(t *testing.T) (int, string) {
 	t.Helper()
 	resp, err := e.browser.Get(e.appURL + "/login")
@@ -78,23 +80,25 @@ func (e *testEnv) login(t *testing.T) (int, string) {
 func TestLogin(t *testing.T) {
 	e := setup(t)
 	status, body := e.login(t)
-	if status != http.StatusOK || !strings.Contains(body, "Jane Doe としてログイン中") {
+	if status != http.StatusOK || !strings.Contains(body, "Logged in as Jane Doe") {
 		t.Fatalf("status = %d, body = %q", status, body)
 	}
 }
 
 // #region test-identity
 // ユーザーは (iss, sub) で識別する。メールアドレスが変わっても同じユーザーのまま。
+// en: Users are identified by (iss, sub). Even if the email address changes, it stays the same user.
 func TestUserIsIdentifiedByIssuerAndSubject(t *testing.T) {
 	e := setup(t)
 	e.login(t)
-	e.op.ExtraClaims["email"] = "jane.new@example.com" // OP 側でメールアドレスを変更した
+	e.op.ExtraClaims["email"] = "jane.new@example.com" // OP 側でメールアドレスを変更した // en: the email address was changed at the OP
 	_, body := e.login(t)
 	if !strings.Contains(body, "user-1") {
 		t.Fatalf("a new user was created: %q", body)
 	}
 
 	// 別の OP で同じ sub を持つユーザーは、別人として扱う
+	// en: A user with the same sub at a different OP is treated as a different person
 	s := NewUserStore()
 	a := s.FindOrCreate("https://op-a.example", "12345", Profile{Email: "same@example.com"})
 	b := s.FindOrCreate("https://op-b.example", "12345", Profile{Email: "same@example.com"})
@@ -107,33 +111,34 @@ func TestUserIsIdentifiedByIssuerAndSubject(t *testing.T) {
 
 // #region test-attacks
 // ID トークンや UserInfo レスポンスに問題があれば、ログインさせない。
+// en: If there is a problem with the ID token or the UserInfo response, the user is not logged in.
 func TestRejectInvalidLogin(t *testing.T) {
 	tests := []struct {
 		name  string
 		setup func(op *fakeop.OP)
 	}{
-		{"nonce が違う（別のログイン試行の ID トークン）", func(op *fakeop.OP) {
+		{"wrong nonce (ID token from another login attempt)", func(op *fakeop.OP) {
 			op.TamperIDToken = func(c map[string]any) { c["nonce"] = "nonce-of-another-login" }
 		}},
-		{"nonce がない", func(op *fakeop.OP) {
+		{"missing nonce", func(op *fakeop.OP) {
 			op.TamperIDToken = func(c map[string]any) { delete(c, "nonce") }
 		}},
-		{"別のクライアント宛ての ID トークン", func(op *fakeop.OP) {
+		{"ID token for a different client", func(op *fakeop.OP) {
 			op.TamperIDToken = func(c map[string]any) { c["aud"] = "evil-app" }
 		}},
-		{"信頼していない受け取り手を含む ID トークン", func(op *fakeop.OP) {
+		{"ID token with an untrusted audience", func(op *fakeop.OP) {
 			op.TamperIDToken = func(c map[string]any) { c["aud"] = []string{clientID, "unknown-api"} }
 		}},
-		{"別の OP が発行した ID トークン", func(op *fakeop.OP) {
+		{"ID token issued by a different OP", func(op *fakeop.OP) {
 			op.TamperIDToken = func(c map[string]any) { c["iss"] = "https://evil.example" }
 		}},
-		{"期限切れの ID トークン", func(op *fakeop.OP) {
+		{"expired ID token", func(op *fakeop.OP) {
 			op.TamperIDToken = func(c map[string]any) { c["exp"] = c["iat"].(int64) - 600 }
 		}},
-		{"UserInfo の sub が ID トークンと違う", func(op *fakeop.OP) {
+		{"UserInfo sub differs from the ID token", func(op *fakeop.OP) {
 			op.UserInfoSubject = "someone-else"
 		}},
-		{"iss パラメータがない（OP はメタデータで対応を宣言している）", func(op *fakeop.OP) {
+		{"missing iss parameter (the OP declares support in its metadata)", func(op *fakeop.OP) {
 			op.OmitIssParam = true
 		}},
 	}
@@ -142,7 +147,7 @@ func TestRejectInvalidLogin(t *testing.T) {
 			e := setup(t)
 			tt.setup(e.op)
 			status, body := e.login(t)
-			if status == http.StatusOK || strings.Contains(body, "ログイン中") {
+			if status == http.StatusOK || strings.Contains(body, "Logged in as") {
 				t.Fatalf("login succeeded: status = %d, body = %q", status, body)
 			}
 		})
@@ -152,6 +157,7 @@ func TestRejectInvalidLogin(t *testing.T) {
 // #endregion test-attacks
 
 // コールバックの再送（同じ認可レスポンスをもう一度送る）は受け付けない。
+// en: Resending the callback (sending the same authorization response again) is not accepted.
 func TestRejectReplayedCallback(t *testing.T) {
 	e := setup(t)
 	var callbackURL string
@@ -175,6 +181,7 @@ func TestRejectReplayedCallback(t *testing.T) {
 }
 
 // OP が署名鍵をローテーションしても、go-oidc が jwks_uri から鍵を取り直してログインできる。
+// en: Even if the OP rotates its signing key, go-oidc re-fetches the keys from jwks_uri and login works.
 func TestKeyRotation(t *testing.T) {
 	e := setup(t)
 	if status, _ := e.login(t); status != http.StatusOK {
@@ -190,6 +197,7 @@ func TestKeyRotation(t *testing.T) {
 }
 
 // Discovery の issuer が設定した issuer と違えば、アプリを起動しない（OIDC Discovery §4.3）。
+// en: If the issuer in Discovery differs from the configured issuer, the app does not start (OIDC Discovery §4.3).
 func TestDiscoveryIssuerMismatch(t *testing.T) {
 	keyOnce.Do(func() { opKey = fakeop.NewKey("key-1", "RS256") })
 	op := fakeop.New(clientID, clientSecret, opKey)
@@ -205,6 +213,7 @@ func TestDiscoveryIssuerMismatch(t *testing.T) {
 
 // #region test-logout
 // ログアウトでアプリのセッションを消し、OP のログアウトエンドポイントへリダイレクトする。
+// en: Logout deletes the app's session and redirects to the OP's logout endpoint.
 func TestLogout(t *testing.T) {
 	e := setup(t)
 	e.login(t)
@@ -223,13 +232,14 @@ func TestLogout(t *testing.T) {
 	}
 
 	// アプリのセッションは消えている
+	// en: The app's session is gone
 	resp, err = e.browser.Get(e.appURL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if strings.Contains(string(body), "ログイン中") {
+	if strings.Contains(string(body), "Logged in as") {
 		t.Fatalf("still logged in: %q", body)
 	}
 }
@@ -237,6 +247,7 @@ func TestLogout(t *testing.T) {
 // #endregion test-logout
 
 // GET でのログアウトは受け付けない（他サイトから勝手にログアウトさせられないように）。
+// en: Logout by GET is not accepted (so that other sites cannot log the user out).
 func TestLogoutRequiresPost(t *testing.T) {
 	e := setup(t)
 	e.login(t)
@@ -253,6 +264,8 @@ func TestLogoutRequiresPost(t *testing.T) {
 // #region test-gooidc-nonce
 // go-oidc の Verify は nonce を確認しない。どんな nonce の ID トークンでも（nonce がなくても）
 // 成功するので、送った nonce との比較はアプリが行う必要がある。
+// en: go-oidc's Verify does not check the nonce. It succeeds for an ID token with any nonce (even without one),
+// en: so the app needs to compare it with the nonce that was sent.
 func TestGoOIDCVerifyDoesNotCheckNonce(t *testing.T) {
 	e := setup(t)
 	ctx := oidc.ClientContext(context.Background(), e.op.Client())

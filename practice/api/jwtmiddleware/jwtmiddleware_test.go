@@ -35,11 +35,12 @@ const (
 var now = time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
 
 // fakeAS は認可サーバーの jwks_uri を模した httptest サーバー。
+// en: fakeAS is an httptest server that imitates the jwks_uri of an authorization server.
 type fakeAS struct {
 	srv     *httptest.Server
 	mu      sync.Mutex
 	public  jwk.Set
-	extra   []json.RawMessage // jwx が解釈できない鍵など、そのまま JWKS に混ぜる JSON
+	extra   []json.RawMessage // jwx が解釈できない鍵など、そのまま JWKS に混ぜる JSON // en: JSON such as keys jwx cannot interpret, mixed into the JWKS as is
 	fetches atomic.Int32
 }
 
@@ -64,6 +65,7 @@ func newFakeAS(t *testing.T) *fakeAS {
 }
 
 // newKey は署名鍵を作り、公開鍵を JWKS に載せる。
+// en: newKey creates a signing key and puts the public key in the JWKS.
 func (as *fakeAS) newKey(t *testing.T, kid string, alg jwa.SignatureAlgorithm, raw any) jwk.Key {
 	t.Helper()
 	priv, err := jwk.Import(raw)
@@ -94,6 +96,7 @@ func ecKey(t *testing.T) *ecdsa.PrivateKey {
 }
 
 // sign はヘッダとクレームを自由に指定して JWS を作る（攻撃用のトークンも作れるように）。
+// en: sign creates a JWS with freely specified header and claims (so that attack tokens can also be made).
 func sign(t *testing.T, key jwk.Key, alg jwa.SignatureAlgorithm, header, claims map[string]any) string {
 	t.Helper()
 	h := jws.NewHeaders()
@@ -152,7 +155,7 @@ func newHarness(t *testing.T) *harness {
 	api := http.NewServeMux()
 	api.Handle("GET /photos", RequireScope(realm, "photos.read", http.HandlerFunc(listPhotos)))
 	api.Handle("POST /photos", RequireScope(realm, "photos.write", http.HandlerFunc(listPhotos)))
-	handler := v.Authenticate(realm, api) // すべての API でトークンを検証する
+	handler := v.Authenticate(realm, api) // すべての API でトークンを検証する // en: validate the token for every API
 	// #endregion wiring
 
 	return &harness{as: as, key: key, handler: handler}
@@ -178,7 +181,7 @@ var atHeader = map[string]any{"typ": "at+jwt"}
 func TestValidToken(t *testing.T) {
 	h := newHarness(t)
 	tok := sign(t, h.key, jwa.ES256(), atHeader, validClaims())
-	for _, scheme := range []string{"Bearer ", "bearer "} { // 方式名は大文字小文字を区別しない
+	for _, scheme := range []string{"Bearer ", "bearer "} { // 方式名は大文字小文字を区別しない // en: the scheme name is case-insensitive
 		rec := h.do("GET", scheme+tok)
 		if rec.Code != http.StatusOK || rec.Body.String() != "photos of user-1" {
 			t.Fatalf("%q: code = %d body = %q", scheme, rec.Code, rec.Body)
@@ -221,6 +224,7 @@ func TestChallenges(t *testing.T) {
 
 // #region rejected-tokens-test
 // 受け入れてはいけないトークンが、すべて 401 invalid_token になること。
+// en: Every token that must not be accepted results in 401 invalid_token.
 func TestRejectedTokens(t *testing.T) {
 	h := newHarness(t)
 	with := func(k string, v any) map[string]any {
@@ -234,11 +238,13 @@ func TestRejectedTokens(t *testing.T) {
 	}
 
 	// 同じ JWKS に載っている RSA 鍵（Config では ES256 しか許可していない）
+	// en: An RSA key in the same JWKS (the Config allows only ES256)
 	rsaRaw, _ := rsa.GenerateKey(rand.Reader, 2048)
 	rsaKey := h.as.newKey(t, "rsa1", jwa.RS256(), rsaRaw)
 	// JWKS に載っていない攻撃者の鍵
+	// en: An attacker's key that is not in the JWKS
 	attacker, _ := jwk.Import(ecKey(t))
-	_ = attacker.Set(jwk.KeyIDKey, "k1") // kid だけ本物に似せる
+	_ = attacker.Set(jwk.KeyIDKey, "k1") // kid だけ本物に似せる // en: make only the kid look like the real one
 
 	tests := map[string]string{
 		"expired":                sign(t, h.key, jwa.ES256(), atHeader, with("exp", now.Add(-time.Minute).Unix())),
@@ -274,6 +280,8 @@ func unsigned(header, claims map[string]any) string {
 
 // hs256WithPublicKey は、公開されている JWKS の中身を HMAC の鍵にして署名したトークンを作る
 // （アルゴリズム混同攻撃、RFC 8725 §2.1）。
+// en: hs256WithPublicKey creates a token signed using the contents of the public JWKS as an HMAC key
+// en: (algorithm confusion attack, RFC 8725 §2.1).
 func hs256WithPublicKey(t *testing.T, as *fakeAS, claims map[string]any) string {
 	t.Helper()
 	as.mu.Lock()
@@ -288,6 +296,7 @@ func hs256WithPublicKey(t *testing.T, as *fakeAS, claims map[string]any) string 
 }
 
 // jku ヘッダで攻撃者の JWKS を指定されても、そこには取りに行かない（RFC 8725 §3.10）。
+// en: Even if the jku header points to an attacker's JWKS, it is not fetched (RFC 8725 §3.10).
 func TestIgnoresJKU(t *testing.T) {
 	h := newHarness(t)
 	evil := newFakeAS(t)
@@ -304,13 +313,15 @@ func TestIgnoresJKU(t *testing.T) {
 // #region rotation-test
 // 認可サーバーが新しい鍵 k2 で署名し始めても、JWKS を取り直して受け入れられること。
 // デタラメな kid を大量に送られても、JWKS の取得は MinRefreshInterval に 1 回までであること。
+// en: Even if the authorization server starts signing with a new key k2, the JWKS is re-fetched and the token is accepted.
+// en: Even if a large number of random kids are sent, the JWKS is fetched at most once per MinRefreshInterval.
 func TestKeyRotationAndRefreshLimit(t *testing.T) {
 	h := newHarness(t)
 	if n := h.as.fetches.Load(); n != 1 {
 		t.Fatalf("initial fetches = %d", n)
 	}
 
-	k2 := h.as.newKey(t, "k2", jwa.ES256(), ecKey(t)) // ローテーション: 新しい鍵を公開
+	k2 := h.as.newKey(t, "k2", jwa.ES256(), ecKey(t)) // ローテーション: 新しい鍵を公開 // en: rotation: publish the new key
 	tok := sign(t, k2, jwa.ES256(), atHeader, validClaims())
 	if rec := h.do("GET", "Bearer "+tok); rec.Code != http.StatusOK {
 		t.Fatalf("rotated key: code = %d", rec.Code)
@@ -352,6 +363,8 @@ func TestNewValidatorRejectsUnsafeConfig(t *testing.T) {
 
 // RFC 7517 §5: 理解できない鍵は無視すべき（SHOULD）。jwx v3 の既定は JWKS 全体を
 // エラーにするので、WithStrictKeySetParsing(false) を指定している。
+// en: RFC 7517 §5: keys that cannot be understood SHOULD be ignored. The jwx v3 default makes the whole JWKS
+// en: an error, so WithStrictKeySetParsing(false) is specified.
 func TestUnknownKeyTypeInJWKSIsIgnored(t *testing.T) {
 	as := newFakeAS(t)
 	key := as.newKey(t, "k1", jwa.ES256(), ecKey(t))
@@ -370,6 +383,7 @@ func TestUnknownKeyTypeInJWKSIsIgnored(t *testing.T) {
 	}
 
 	// 参考: jwx の既定（厳格）では、同じ JWKS の解析そのものが失敗する
+	// en: For reference: with the jwx default (strict), parsing this same JWKS itself fails
 	b, _ := json.Marshal(map[string]any{"keys": as.extra})
 	if _, err := jwk.Parse(b); err == nil {
 		t.Fatal("expected jwx's default strict parsing to fail")
@@ -378,6 +392,8 @@ func TestUnknownKeyTypeInJWKSIsIgnored(t *testing.T) {
 
 // jwx の jwt.Parse は、exp が「ない」トークンを既定では拒否しない。
 // そのため Validator は jwt.WithRequiredClaim(jwt.ExpirationKey) を指定している。
+// en: jwx's jwt.Parse does not reject a token without exp by default.
+// en: That is why the Validator specifies jwt.WithRequiredClaim(jwt.ExpirationKey).
 func TestJWXDoesNotRequireExpByDefault(t *testing.T) {
 	as := newFakeAS(t)
 	key := as.newKey(t, "k1", jwa.ES256(), ecKey(t))
@@ -390,9 +406,11 @@ func TestJWXDoesNotRequireExpByDefault(t *testing.T) {
 
 // 1 つの鍵は 1 つのアルゴリズムだけで使う（RFC 8725 §3.1）。alg のない RSA 鍵は、
 // RS256 と PS256 の両方を許可しているとどちらの鍵か決められないので使わない。
+// en: One key is used with only one algorithm (RFC 8725 §3.1). An RSA key without alg cannot be
+// en: attributed to either RS256 or PS256 when both are allowed, so it is not used.
 func TestRSAKeyWithoutAlgIsBoundToOneAlgorithm(t *testing.T) {
 	raw, _ := rsa.GenerateKey(rand.Reader, 2048)
-	key, err := jwk.PublicKeyOf(&raw.PublicKey) // JWK に alg がない
+	key, err := jwk.PublicKeyOf(&raw.PublicKey) // JWK に alg がない // en: the JWK has no alg
 	if err != nil {
 		t.Fatal(err)
 	}

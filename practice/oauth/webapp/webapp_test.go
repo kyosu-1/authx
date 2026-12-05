@@ -13,6 +13,7 @@ import (
 )
 
 // 偽の認可サーバーとアプリを立ててブラウザの動きを再現する。
+// en: Set up a fake authorization server and the app, and reproduce the browser's behavior.
 func TestLoginFlow(t *testing.T) {
 	var (
 		gotChallenge string
@@ -83,6 +84,7 @@ func TestLoginFlow(t *testing.T) {
 	}
 
 	// 同じコールバックの再送（リプレイ）は、保留中トランザクションが消えているので失敗する
+	// en: Resending the same callback (replay) fails, because the pending transaction has been deleted
 	resp, err = browser.Get(appSrv.URL + "/callback?code=the-code&state=x&iss=" + url.QueryEscape(as.URL))
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +96,7 @@ func TestLoginFlow(t *testing.T) {
 }
 
 // 別のブラウザ（攻撃者の Cookie なし）にコールバックを踏ませても受け付けない。
+// en: A callback made to be visited by another browser (without the attacker's cookie) is not accepted.
 func TestCallbackWithoutLoginIsRejected(t *testing.T) {
 	app := &App{OAuth2: NewOAuth2Config("https://as/authorize", "https://as/token", "c", "s", "https://app/cb", nil)}
 	rec := httptest.NewRecorder()
