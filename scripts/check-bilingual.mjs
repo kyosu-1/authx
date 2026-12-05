@@ -92,11 +92,14 @@ export function checkSource(text, file) {
     if (JA.test(str)) out.push(`${file}:${n}: japanese in string literal`);
     if (JA.test(blockText)) out.push(`${file}:${n}: japanese in block comment`);
     if (commentAt >= 0) {
-      const comment = line.slice(commentAt + 2);
-      const m = comment.indexOf("// en:");
-      const ja = m < 0 ? comment : comment.slice(0, m);
-      if (JA.test(ja) && m < 0) out.push(`${file}:${n}: missing // en: after trailing japanese comment`);
-      else if (m >= 0 && JA.test(comment.slice(m))) out.push(`${file}:${n}: japanese in // en: part`);
+      // サイトのフィルタと同じ厳密なマーカー ` // en: ` + 空でない英文のみ受け付ける
+      const m = line.indexOf(" // en: ", commentAt);
+      const ja = m < 0 ? line.slice(commentAt) : line.slice(commentAt, m);
+      const en = m < 0 ? "" : line.slice(m + 8);
+      if (m >= 0 && JA.test(en)) out.push(`${file}:${n}: japanese in // en: part`);
+      else if (JA.test(ja) && (m < 0 || en.trim() === "")) {
+        out.push(`${file}:${n}: missing // en: after trailing japanese comment`);
+      }
     }
   });
   flush();

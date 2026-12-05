@@ -84,3 +84,10 @@ test("ブロックコメント内の日本語は違反", () => {
   assert.equal(v.length, 1);
   assert.match(v[0], /block comment/);
 });
+
+test("行末マーカーは厳密に ` // en: ` + 非空の英文のみ", () => {
+  for (const src of ["x // 日本語 // en:x", "x // 日本語 // en:", "x // 日本語 // en: ", "x // 日本語 // en:\tEnglish"]) {
+    assert.equal(checkSource(src + "\n", f).length, 1, src);
+  }
+  assert.deepEqual(checkSource("x // 日本語 // en: English\n", f), []);
+});
