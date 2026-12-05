@@ -38,3 +38,38 @@ test('ascii-only comments kept in both', () => {
 	assert.deepEqual(filterComments(l, 'ja'), l);
 	assert.deepEqual(filterComments(l, 'en'), l);
 });
+
+test('godoc paragraphs', () => {
+	const l = ['// 日本語', '//', '// 続き', '// en: English', '//', '// en: more'];
+	assert.deepEqual(filterComments(l, 'en'), ['// English', '//', '// more']);
+	assert.deepEqual(filterComments(l, 'ja'), ['// 日本語', '//', '// 続き']);
+});
+
+test('en marker without trailing space', () => {
+	const l = ['// 日本語', '// en:', '// en: x'];
+	assert.deepEqual(filterComments(l, 'en'), ['// x']);
+	assert.deepEqual(filterComments(l, 'ja'), ['// 日本語']);
+	const m = ['// 日本語', '// 続き', '// en: A', '// en:', '// en: B'];
+	assert.deepEqual(filterComments(m, 'en'), ['// A', '//', '// B']);
+});
+
+test('region dedent after filtering', async () => {
+	const fs = await import('node:fs');
+	const os = await import('node:os');
+	const path = await import('node:path');
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gs-'));
+	fs.mkdirSync(path.join(dir, 'site'));
+	fs.writeFileSync(
+		path.join(dir, 'x.go'),
+		['// #region r', '\t// 日本語', '\t\t// en: English', '\t\tx := 1', '// #endregion r'].join('\n'),
+	);
+	const cwd = process.cwd();
+	process.chdir(path.join(dir, 'site'));
+	try {
+		const { readGoSource } = await import('./go-source.ts');
+		assert.equal(readGoSource('x.go', 'r', 'en').code, '// English\nx := 1');
+		assert.equal(readGoSource('x.go', 'r', 'ja').code, '// 日本語\n\tx := 1');
+	} finally {
+		process.chdir(cwd);
+	}
+});

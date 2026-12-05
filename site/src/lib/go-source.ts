@@ -32,30 +32,72 @@ const enMarker = ' // en: ';
  */
 export function filterComments(lines: string[], lang: Lang): string[] {
 	const out: string[] = [];
-	for (const line of lines) {
-		const trimmed = line.trimStart();
-		const indent = line.slice(0, line.length - trimmed.length);
-		if (trimmed.startsWith('// en: ')) {
-			if (lang === 'en') out.push(indent + '// ' + trimmed.slice('// en: '.length));
+	let i = 0;
+	while (i < lines.length) {
+		if (!isWholeLineComment(lines[i])) {
+			const r = filterLine(lines[i], lang);
+			if (r !== null) out.push(r);
+			i++;
 			continue;
 		}
-		const idx = line.lastIndexOf(enMarker);
-		if (idx >= 0) {
-			let before = line.slice(0, idx);
-			if (lang === 'ja') {
-				out.push(before);
-				continue;
-			}
-			const english = line.slice(idx + enMarker.length);
-			const jp = before.lastIndexOf(' // ');
-			if (jp >= 0 && japaneseRe.test(before.slice(jp))) before = before.slice(0, jp);
-			out.push(before + ' // ' + english);
-			continue;
+		// 同じインデントで連続する行全体のコメントを 1 ブロックとして扱う
+		const indent = indentOf(lines[i]);
+		let j = i;
+		while (j < lines.length && isWholeLineComment(lines[j]) && indentOf(lines[j]) === indent) j++;
+		const block = lines.slice(i, j);
+		const filtered: string[] = [];
+		for (const l of block) {
+			const r = filterLine(l, lang);
+			if (r !== null) filtered.push(r);
 		}
-		if (lang === 'en' && trimmed.startsWith('//') && japaneseRe.test(trimmed)) continue;
-		out.push(line);
+		const touched = filtered.length !== block.length || filtered.some((l, k) => l !== block[k]);
+		out.push(...(touched ? cleanBlock(filtered) : filtered));
+		i = j;
 	}
 	return out;
+}
+
+const bareRe = /^\s*\/\/\s*$/;
+const enLineRe = /^(\s*)\/\/ en:( |$)/;
+
+function indentOf(line: string): string {
+	return line.slice(0, line.length - line.trimStart().length);
+}
+
+function isWholeLineComment(line: string): boolean {
+	return line.trimStart().startsWith('//');
+}
+
+/** ブロック先頭・末尾の空の `//` を除き、連続する空の `//` を 1 行にまとめる */
+function cleanBlock(block: string[]): string[] {
+	const res: string[] = [];
+	for (const l of block) {
+		if (bareRe.test(l) && (res.length === 0 || bareRe.test(res[res.length - 1]))) continue;
+		res.push(l);
+	}
+	while (res.length > 0 && bareRe.test(res[res.length - 1])) res.pop();
+	return res;
+}
+
+/** 1 行を言語に合わせて変換する。行ごと除く場合は null */
+function filterLine(line: string, lang: Lang): string | null {
+	const trimmed = line.trimStart();
+	const m = enLineRe.exec(line);
+	if (m) {
+		if (lang === 'ja') return null;
+		return m[1] + '//' + line.slice(m[0].length - (m[2] === ' ' ? 1 : 0));
+	}
+	const idx = line.lastIndexOf(enMarker);
+	if (idx >= 0) {
+		let before = line.slice(0, idx);
+		if (lang === 'ja') return before;
+		const english = line.slice(idx + enMarker.length);
+		const jp = before.lastIndexOf(' // ');
+		if (jp >= 0 && japaneseRe.test(before.slice(jp))) before = before.slice(0, jp);
+		return before + ' // ' + english;
+	}
+	if (lang === 'en' && trimmed.startsWith('//') && japaneseRe.test(trimmed)) return null;
+	return line;
 }
 
 export function readGoSource(
