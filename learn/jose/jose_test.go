@@ -17,8 +17,10 @@ import (
 )
 
 // ---- RFC のテストベクタ ----
+// en: ---- RFC test vectors ----
 
 // RFC 7515 Appendix A.2（RS256）
+// en: RFC 7515 Appendix A.2 (RS256)
 const (
 	rfc7515A2Token = "eyJhbGciOiJSUzI1NiJ9" +
 		".eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ" +
@@ -27,6 +29,7 @@ const (
 )
 
 // RFC 7515 Appendix A.3（ES256）
+// en: RFC 7515 Appendix A.3 (ES256)
 const (
 	rfc7515A3Token = "eyJhbGciOiJFUzI1NiJ9" +
 		".eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ" +
@@ -35,6 +38,7 @@ const (
 )
 
 // RFC 8037 Appendix A.2 / A.4（EdDSA, Ed25519）
+// en: RFC 8037 Appendix A.2 / A.4 (EdDSA, Ed25519)
 const (
 	rfc8037Token = "eyJhbGciOiJFZERTQSJ9.RXhhbXBsZSBvZiBFZDI1NTE5IHNpZ25pbmc" +
 		".hgyY0il_MGCjP0JzlnLWG1PPOt7-09PGcvMg3AIbQR6dWbhijcNR4ki4iylGjg5BhVsPt9g7sVvpAr_MuM0KAg"
@@ -69,6 +73,7 @@ func TestRFCVectors(t *testing.T) {
 				t.Fatalf("Verify: %v", err)
 			}
 			// 1 ビット改ざんすると失敗する
+			// en: Flipping one bit makes verification fail
 			tampered := *jws
 			tampered.signingInput = append([]byte{}, jws.signingInput...)
 			tampered.signingInput[len(tampered.signingInput)-1] ^= 1
@@ -76,6 +81,7 @@ func TestRFCVectors(t *testing.T) {
 				t.Fatalf("tampered: err = %v", err)
 			}
 			// 許可していないアルゴリズムは拒否する
+			// en: An algorithm that is not allowed is rejected
 			if err := jws.Verify(key, []string{"PS256"}); !errors.Is(err, ErrAlgNotAllowed) {
 				t.Fatalf("not allowed: err = %v", err)
 			}
@@ -84,9 +90,11 @@ func TestRFCVectors(t *testing.T) {
 }
 
 // ---- 攻撃シナリオ ----
+// en: ---- Attack scenarios ----
 
 // #region attack-none
 // alg: none のトークンは、許可リストに何を入れていても受け入れない（RFC 8725 §2.1, §3.1）。
+// en: A token with alg: none is not accepted, whatever is in the allow list (RFC 8725 §2.1, §3.1).
 func TestRejectAlgNone(t *testing.T) {
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
 	pl := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"admin"}`))
@@ -106,6 +114,9 @@ func TestRejectAlgNone(t *testing.T) {
 // RSA 公開鍵を HMAC の共通鍵として使わせる「アルゴリズム混同攻撃」（RFC 8725 §2.1）。
 // 攻撃者は公開鍵（誰でも入手できる）を HS256 の鍵として署名し、alg を HS256 にする。
 // 検証側が alg ヘッダを信じて鍵の種類を確かめないと、この署名が通ってしまう。
+// en: The "algorithm confusion attack" that makes an RSA public key be used as an HMAC shared key (RFC 8725 §2.1).
+// en: The attacker signs with the public key (which anyone can obtain) as the HS256 key, and sets alg to HS256.
+// en: If the verifier trusts the alg header and does not check the type of the key, this signature passes.
 func TestRejectAlgorithmConfusion(t *testing.T) {
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`))
 	pl := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"admin"}`))
@@ -116,6 +127,7 @@ func TestRejectAlgorithmConfusion(t *testing.T) {
 	}
 	set := &JWKSet{Keys: []*JWK{mustJWK(t, rfc7515A2JWK)}}
 	// 検証側は RS256 しか許可していないので、HS256 のトークンはそもそも検証に進まない
+	// en: The verifier allows only RS256, so an HS256 token never reaches verification
 	if _, err := jws.VerifyWithSet(set, []string{"RS256"}); !errors.Is(err, ErrAlgNotAllowed) {
 		t.Fatalf("err = %v, want ErrAlgNotAllowed", err)
 	}
@@ -126,6 +138,8 @@ func TestRejectAlgorithmConfusion(t *testing.T) {
 // #region attack-jku
 // トークン自身が「この鍵で検証して」と指定する jku / jwk ヘッダは信用しない（RFC 8725 §3.10）。
 // 攻撃者は自分の鍵で署名し、その公開鍵の置き場所（jku）や公開鍵そのもの（jwk）を添えられるからだ。
+// en: Do not trust the jku / jwk headers, with which the token itself says "verify with this key" (RFC 8725 §3.10).
+// en: This is because an attacker can sign with their own key and attach where that public key is located (jku) or the public key itself (jwk).
 func TestRejectEmbeddedKeyHeaders(t *testing.T) {
 	for _, h := range []string{
 		`{"alg":"ES256","jku":"https://attacker.example/jwks"}`,
@@ -149,11 +163,13 @@ func TestParseCompactMalformed(t *testing.T) {
 	for _, tok := range []string{
 		"a.b",
 		"a.b.c.d.e",                    // JWE
-		"eyJhbGciOiJFUzI1NiJ9=.e30.AA", // パディング付き
-		"eyJhbGciOiJFUzI1NiJ9.e3+.AA",  // base64url 以外の文字
-		base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT"}`)) + ".e30.AA", // alg なし
+		"eyJhbGciOiJFUzI1NiJ9=.e30.AA", // パディング付き // en: with padding
+		"eyJhbGciOiJFUzI1NiJ9.e3+.AA",  // base64url 以外の文字 // en: characters other than base64url
+		base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT"}`)) + ".e30.AA", // alg なし // en: no alg
 		// 署名の途中に改行や空白を入れたもの。Go の base64 デコーダは \r\n を読み飛ばすので、
 		// 文字の確認をしないと「正しい署名」として通ってしまう（RFC 7515 §5.2 手順 7）
+		// en: A signature with a line break or a space inserted in the middle. Go's base64 decoder skips \r\n,
+		// en: so without checking the characters it would pass as a "valid signature" (RFC 7515 §5.2 step 7)
 		rfc7515A3Token[:len(rfc7515A3Token)-10] + "\r\n" + rfc7515A3Token[len(rfc7515A3Token)-10:],
 		rfc7515A3Token[:len(rfc7515A3Token)-10] + " " + rfc7515A3Token[len(rfc7515A3Token)-10:],
 		rfc7515A3Token + "\n",
@@ -170,16 +186,19 @@ func TestParseCompactMalformed(t *testing.T) {
 
 func TestParseJWK(t *testing.T) {
 	// 曲線上にない点は拒否する（RFC 8725 §3.4）
+	// en: A point that is not on the curve is rejected (RFC 8725 §3.4)
 	bad := `{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}`
 	if _, err := ParseJWK([]byte(bad)); err == nil {
 		t.Error("point not on curve must be rejected")
 	}
 	// 秘密鍵を含む JWK は検証鍵として受け取らない
+	// en: A JWK that contains a private key is not accepted as a verification key
 	priv := `{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"}`
 	if _, err := ParseJWK([]byte(priv)); err == nil {
 		t.Error("JWK with private parameters must be rejected")
 	}
 	// 2048 ビット未満の RSA 鍵は拒否する
+	// en: An RSA key of fewer than 2048 bits is rejected
 	k, _ := rsa.GenerateKey(rand.Reader, 1024)
 	small, _ := json.Marshal(map[string]string{
 		"kty": "RSA",
@@ -202,6 +221,7 @@ func TestJWKSetSkipsUnknownKeys(t *testing.T) {
 }
 
 // ---- JWT のクレーム検証 ----
+// en: ---- Claim validation of a JWT ----
 
 type testSigner struct {
 	key *ecdsa.PrivateKey
@@ -320,12 +340,14 @@ func TestParseAndValidate(t *testing.T) {
 
 // 1 つの鍵は 1 つのアルゴリズムだけで使う（RFC 8725 §3.1）。
 // alg のない RSA 鍵は、許可リストに RS256 と PS256 の両方があるとどちらの鍵か決められないので使わない。
+// en: Each key is used with one algorithm only (RFC 8725 §3.1).
+// en: An RSA key without alg cannot be tied to one key when the allow list has both RS256 and PS256, so it is not used.
 func TestRSAKeyWithoutAlgIsBoundToOneAlgorithm(t *testing.T) {
 	jws, err := ParseCompact(rfc7515A2Token) // RS256
 	if err != nil {
 		t.Fatal(err)
 	}
-	noAlg := mustJWK(t, rfc7515A2JWK) // JWK に alg がない
+	noAlg := mustJWK(t, rfc7515A2JWK) // JWK に alg がない // en: the JWK has no alg
 	if err := jws.Verify(noAlg, []string{"RS256"}); err != nil {
 		t.Fatalf("RS256 only: %v", err)
 	}
@@ -357,6 +379,7 @@ func TestPS256AndEd25519(t *testing.T) {
 	}
 
 	// 完全指定アルゴリズム名 Ed25519（RFC 9864）
+	// en: Fully-specified algorithm name Ed25519 (RFC 9864)
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	input = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"Ed25519"}`)) + ".e30"
 	esig := ed25519.Sign(priv, []byte(input))
@@ -372,6 +395,8 @@ func TestPS256AndEd25519(t *testing.T) {
 
 // 巨大な exp・nbf は int64 への変換でオーバーフローし、遠い過去・未来に化けうる。
 // 解析の段階で範囲外として拒否されることを確かめる。
+// en: A huge exp or nbf overflows when converted to int64 and can turn into a time in the distant past or future.
+// en: Check that it is rejected as out of range at the parsing stage.
 func TestNumericDateOutOfRange(t *testing.T) {
 	for _, in := range []string{`1e19`, `-1e19`, `253402300800`, `"1700000000"`} {
 		var d NumericDate

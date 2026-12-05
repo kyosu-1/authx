@@ -19,6 +19,7 @@ func accessTokenFixture(t *testing.T) (*testSigner, *JWKSet, AccessTokenOptions,
 		Now:         func() time.Time { return now },
 	}
 	// RFC 9068 §2.2 の必須クレームをすべて持つアクセストークン
+	// en: An access token that has every REQUIRED claim of RFC 9068 §2.2
 	claims := map[string]any{
 		"iss":       "https://as.example",
 		"sub":       "user-1",
@@ -34,7 +35,7 @@ func accessTokenFixture(t *testing.T) (*testSigner, *JWKSet, AccessTokenOptions,
 
 func TestValidateAccessToken(t *testing.T) {
 	s, set, opts, claims := accessTokenFixture(t)
-	for _, typ := range []string{"at+jwt", "application/at+jwt", "at+JWT"} { // at+JWT は RFC 9068 §3 の例
+	for _, typ := range []string{"at+jwt", "application/at+jwt", "at+JWT"} { // at+JWT は RFC 9068 §3 の例 // en: at+JWT is the example in RFC 9068 §3
 		tok := s.sign(t, map[string]any{"alg": "ES256", "kid": "k1", "typ": typ}, claims)
 		c, err := ValidateAccessToken(tok, set, opts)
 		if err != nil {
@@ -49,19 +50,22 @@ func TestValidateAccessToken(t *testing.T) {
 // #region id-token-rejected
 // 同じ認可サーバー（同じ iss・同じ署名鍵）が発行した ID トークンを、
 // クライアントがアクセストークンの代わりに API へ送ってきたケース。
+// en: The case where a client sends to the API an ID token issued by the same authorization server
+// en: (same iss, same signing key) in place of an access token.
 func TestIDTokenIsNotAnAccessToken(t *testing.T) {
 	s, set, opts, _ := accessTokenFixture(t)
 	now := opts.Now()
 	idToken := map[string]any{
 		"iss":   "https://as.example",
 		"sub":   "user-1",
-		"aud":   "photo-printer", // ID トークンの aud はクライアントの client_id
+		"aud":   "photo-printer", // ID トークンの aud はクライアントの client_id // en: the aud of an ID token is the client's client_id
 		"exp":   now.Unix() + 300,
 		"iat":   now.Unix(),
 		"nonce": "n-0S6_WzA2Mj",
 	}
 
 	// ID トークンには typ が "JWT" のものも、typ がないものもある。どちらも拒否する（RFC 9068 §4）
+	// en: ID tokens may have typ "JWT" or no typ at all. Reject both (RFC 9068 §4)
 	for _, hdr := range []map[string]any{
 		{"alg": "ES256", "kid": "k1", "typ": "JWT"},
 		{"alg": "ES256", "kid": "k1"},
@@ -73,6 +77,7 @@ func TestIDTokenIsNotAnAccessToken(t *testing.T) {
 	}
 
 	// たとえ aud が API を指していても、typ で区別できるので受け入れない
+	// en: Even if aud points at the API, the token is rejected because typ tells the two apart
 	idToken["aud"] = []string{"photo-printer", "https://api.example"}
 	_, err := ValidateAccessToken(s.sign(t, map[string]any{"alg": "ES256", "kid": "k1", "typ": "JWT"}, idToken), set, opts)
 	if !errors.Is(err, ErrTyp) {
@@ -104,7 +109,7 @@ func TestValidateAccessTokenRejects(t *testing.T) {
 		{"token introspection response (RFC 9701)",
 			map[string]any{"alg": "ES256", "kid": "k1", "typ": "token-introspection+jwt"}, claims, ErrTyp},
 		{"token for another resource server", atHeader, with("aud", "https://other-api.example"), ErrAudience},
-		{"different issuer", atHeader, with("iss", "https://as.example/"), ErrIssuer}, // 末尾スラッシュも別物
+		{"different issuer", atHeader, with("iss", "https://as.example/"), ErrIssuer}, // 末尾スラッシュも別物 // en: a trailing slash makes it a different issuer
 		{"expired", atHeader, with("exp", now.Unix()-60), ErrExpired},
 		{"missing sub", atHeader, with("sub", nil), ErrMissingClaim},
 		{"missing client_id", atHeader, with("client_id", nil), ErrMissingClaim},

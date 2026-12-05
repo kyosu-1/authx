@@ -13,4 +13,20 @@
 // このパッケージは仕様の各手順がコードのどこに対応するかを示すためのものです。
 // 本番環境では github.com/go-jose/go-jose や github.com/lestrrat-go/jwx などの
 // 保守されたライブラリを使ってください。
+// en: Package jose is a learning implementation that verifies signatures and validates claims for
+// en: JWS (RFC 7515), JWK (RFC 7517), JWA (RFC 7518), and JWT (RFC 7519), written to follow the steps
+// en: of the specifications and the JWT BCP (RFC 8725).
+// en:
+// en: It covers only the side that verifies a JWT it has received.
+// en:
+// en:   - Parsing and signature verification of JWS Compact Serialization
+// en:   - Algorithms: RS256 / PS256 / ES256 / EdDSA (Ed25519)
+// en:   - JWK / JWK Set (public keys only)
+// en:   - Validation of the registered JWT claims (iss / sub / aud / exp / nbf / iat)
+// en:
+// en: # Do not use this in production
+// en:
+// en: This package exists to show where each step of the specifications lives in code.
+// en: In production, use a maintained library such as github.com/go-jose/go-jose or
+// en: github.com/lestrrat-go/jwx.
 package jose
