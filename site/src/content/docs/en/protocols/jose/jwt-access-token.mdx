@@ -1,0 +1,240 @@
+---
+title: JWT access tokens (RFC 9068)
+description: Explains RFC 9068, the standard profile for OAuth access tokens in JWT format. Covers what it means that typ is at+jwt, the required claims, the validation steps a resource server performs, why an ID token must not be accepted as an access token, and when to use opaque tokens with introspection (RFC 7662, RFC 9701) instead.
+sidebar:
+  order: 3
+specs: [rfc9068, rfc6749, rfc7515, rfc7519, rfc8725, rfc6750, rfc8707, rfc8414, rfc8693, rfc9700, rfc7662, rfc9701, oidc-core]
+verified: 2026-12-06
+audience: both
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+The OAuth 2.0 specification (<Spec id="rfc6749" />) **does not define the format** of an access token. It can be a random string used to look up a record in the authorization server's database, or it can be a signed JWT. With a JWT, an API (resource server) can validate the token without asking the authorization server. But vendors used their own different claims, so the tokens were not interoperable.
+
+<Spec id="rfc9068" /> defines **a common shape for JWT-format access tokens, and the validation steps at the resource server**. This page explains what it contains and, in particular, an especially important mechanism: the one that keeps an ID token from being accepted as an access token.
+
+<Aside type="tip" title="What you will learn">
+- The header (`typ: at+jwt`) and the required claims of a JWT access token
+- The validation steps a resource server MUST perform
+- What happens if you accept an ID token as an access token, and how `typ` prevents it
+- When to use opaque tokens with introspection instead
+</Aside>
+
+## The cast
+
+| Name | Name in the specification | Example on this page |
+|---|---|---|
+| User | Resource Owner | A person with an account on a photo-sharing service |
+| Client | Client | A web app that prints photos (its `client_id` is `photo-printer`) |
+| Authorization server | Authorization Server | The photo-sharing service's login and consent screens (`https://as.example`) |
+| Resource server | Resource Server | The photo-sharing service's API (`https://api.example`) |
+
+The star of this page is the resource server. A resource server has to check for itself that the access token it received is one that was issued "**for itself**", "**by an authorization server it trusts**", "**as an access token**", and that is "**still valid**".
+
+## The overall flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client<br/>(photo-printer)
+    participant AS as Authorization server<br/>(as.example)
+    participant RS as Resource server<br/>(api.example)
+
+    Note over RS: At startup: get the issuer and jwks_uri<br/>from the AS metadata, then<br/>fetch and cache the JWK Set
+    C->>AS: Token request<br/>(resource=https://api.example)
+    AS-->>C: Access token (JWT, typ: at+jwt,<br/>aud: https://api.example)
+    C->>RS: GET /photos<br/>Authorization: Bearer (JWT)
+    Note over RS: Validate typ, signature, iss, aud, and exp;<br/>decide authorization by scope
+    RS-->>C: 200 OK (or 401 / 403)
+```
+
+The authorization server SHOULD publish the location of the public keys used for signature verification (`jwks_uri`) and the value that goes in `iss` (`issuer`) in the **authorization server metadata** (<Spec id="rfc8414" />) (<Spec id="rfc9068" sec="4" />). The resource server keeps these as configuration.
+
+## What is inside a JWT access token
+
+This is the example from <Spec id="rfc9068" sec="3" />.
+
+```jsonc
+// Header
+{"typ":"at+JWT","alg":"RS256","kid":"RjEwOwOA"}
+
+// Claims
+{
+  "iss": "https://authorization-server.example.com/",
+  "sub": "5ba552d67",
+  "aud":   "https://rs.example.com/",
+  "exp": 1639528912,
+  "iat": 1618354090,
+  "jti" : "dbe39bf3a3ba4238a513f51d6e1691c4",
+  "client_id": "s6BhdRkqt3",
+  "scope": "openid profile reademail"
+}
+```
+
+### Header
+
+- **A signature is required** (MUST). `alg` MUST NOT be `none`. Public-key signatures are RECOMMENDED (<Spec id="rfc9068" sec="2.1" />).
+- Authorization servers and resource servers MUST support `RS256` (<Spec id="rfc9068" sec="2.1" />).
+- **`typ` MUST contain the media type `application/at+jwt`.** Omitting `application/` is RECOMMENDED, so the actual value SHOULD be `at+jwt` (<Spec id="rfc9068" sec="2.1" />).
+
+The `typ` in the example is `at+JWT` because media types are case-insensitive (<Spec id="rfc7515" sec="4.1.9" />). A resource server treats `at+jwt`, `AT+JWT`, and `application/at+jwt` as the same thing.
+
+### Claims
+
+| Claim | Required? | Meaning | Source |
+|---|---|---|---|
+| `iss` | **Required** | The authorization server that issued the token | <Spec id="rfc9068" sec="2.2" /> |
+| `exp` | **Required** | Expiration time | <Spec id="rfc9068" sec="2.2" /> |
+| `aud` | **Required** | The resource server that is to receive this token | <Spec id="rfc9068" sec="2.2" /> |
+| `sub` | **Required** | The subject. SHOULD be the user's ID in flows that involve a user, and the client's ID for client credentials | <Spec id="rfc9068" sec="2.2" /> |
+| `client_id` | **Required** | The client that requested the token | <Spec id="rfc9068" sec="2.2" />, <Spec id="rfc8693" sec="4.3" /> |
+| `iat` | **Required** | Issued-at time | <Spec id="rfc9068" sec="2.2" /> |
+| `jti` | **Required** | A unique ID for the token | <Spec id="rfc9068" sec="2.2" /> |
+| `scope` | SHOULD be included if the request had a scope | Space-separated scopes | <Spec id="rfc9068" sec="2.2.3" />, <Spec id="rfc8693" sec="4.2" /> |
+| `auth_time`, `acr`, `amr` | Optional | The time, strength, and method of the user's authentication | <Spec id="rfc9068" sec="2.2.1" /> |
+| `groups`, `roles`, `entitlements` | Optional | Permissions by group or role (these names SHOULD be used if you include them) | <Spec id="rfc9068" sec="2.2.3.1" /> |
+
+### How aud is determined
+
+If the client adds a `resource` parameter (<Spec id="rfc8707" />) to the token request, `aud` SHOULD be the same as that value (<Spec id="rfc9068" sec="3" />). If there is no `resource`, the authorization server MUST put the identifier of a default resource in `aud`.
+
+Also, when the same authorization server issues tokens for several resource servers, it **MUST use a different `aud` for each resource server** (<Spec id="rfc9068" sec="5" />). Otherwise, a token meant for one API can be reused at another API. <Spec id="rfc9700" sec="4.10.2" /> also explains that restricting an access token to a specific resource server reduces the damage if the token leaks.
+
+## Validation at the resource server
+
+<Spec id="rfc9068" sec="4" /> defines the validation that a resource server MUST perform, as follows.
+
+<Steps>
+
+1. **Check that `typ` is `at+jwt` or `application/at+jwt`, and reject anything else** (MUST).
+
+2. If the token is encrypted, decrypt it. A token that was agreed to be encrypted but is not encrypted SHOULD be rejected.
+
+3. Check that **`iss` exactly matches the authorization server's issuer identifier** (MUST).
+
+4. Check that **`aud` contains a value that identifies you**, and reject the token if it does not (MUST).
+
+5. **Verify the signature** (MUST). If `alg` is `none`, reject the token (MUST), and use the keys the authorization server has published (MUST).
+
+6. Check that **the current time is before `exp`** (MUST). You MAY allow a leeway, normally no more than a few minutes, to account for clock skew.
+
+</Steps>
+
+If any check fails, you MUST return an error as in <Spec id="rfc6750" sec="3.1" />, and the error code MUST be `invalid_token` (<Spec id="rfc9068" sec="4" />). If there are claims related to authorization, such as `scope`, you SHOULD use them to decide whether to permit the request.
+
+`ValidateAccessToken` in the learning implementation builds these steps on top of [general JWT validation](../jwt-validation/).
+
+<GoCode file="learn/jose/accesstoken.go" region="validate-access-token" />
+
+<Aside type="note" title="Checking that the required claims exist">
+The steps in <Spec id="rfc9068" sec="4" /> do not include checking that `sub`, `client_id`, `iat`, and `jti` are present. On the other hand, the later <Spec id="rfc9701" sec="8.1" /> says that a resource server MUST check the `typ` of a JWT access token and **MUST check that all the claims required of an access token at minimum are present**. The learning implementation checks that all the claims that <Spec id="rfc9068" sec="2.2" /> makes required are present.
+</Aside>
+
+### Which key to verify with
+
+According to <Spec id="rfc9068" sec="4" />, an authorization server MAY use different keys for ID tokens and access tokens, but there is no mechanism to mark "this key is for access tokens". As a result, the resource server ends up **accepting a token signed with any key the authorization server has published** (<Spec id="rfc9068" sec="5" />).
+
+This means that **separating the keys does not prevent mixing up an ID token and an access token**. What prevents the mix-up is `typ`, described next.
+
+## Do not accept an ID token as an access token
+
+An OpenID Connect **ID token** is a JWT that tells **the client** "this user has logged in" (<Spec id="oidc-core" sec="2" anchor="IDToken" />). It carries `iss`, `sub`, `aud`, `exp`, and `iat`, and it is often signed by the same authorization server with the same key, so it looks very much like a JWT access token (<Spec id="rfc9068" sec="5" />).
+
+### Attack scenario
+
+Suppose the photo-sharing service's authorization server also offers "Sign in with the photo-sharing service" to external apps. An attacker registers their own app, `evil-app`, with this authorization server.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant E as Attacker's app<br/>(evil-app)
+    participant AS as Authorization server<br/>(as.example)
+    participant RS as Photo API<br/>(api.example)
+
+    U->>E: "Sign in with the photo-sharing service"
+    E->>AS: OpenID Connect login
+    AS-->>E: ID token<br/>(iss=as.example, sub=user, aud=evil-app)
+    Note over E: This should be used only to confirm the login
+    E->>RS: GET /photos<br/>Authorization: Bearer (ID token)
+    Note over RS: If it checks only the signature, iss, and exp,<br/>this is "a valid JWT issued by as.example"
+    RS-->>E: The user's photos
+```
+
+The user only signed in to `evil-app`. They did not consent to access to their photos. Even so, if the resource server accepts the token just because it is "a JWT signed by an authorization server it trusts and within its validity period", the attacker can read the user's photos. Even with no malicious intent, it is common to see implementations in which a client mistakenly sends the ID token it holds to an API.
+
+### Why aud alone is not enough
+
+In this example, the ID token's `aud` is `evil-app`, so a resource server that checks `aud` correctly can reject it. In practice, though:
+
+- Your own SPA and API may use the same identifier, so the ID token's `aud` (= `client_id`) and the API's `aud` end up matching.
+- An ID token's `aud` can hold multiple values (<Spec id="oidc-core" sec="2" anchor="IDToken" />).
+
+For reasons like these, `aud` alone sometimes cannot tell them apart. <Spec id="rfc8725" sec="3.12" /> says that if the same issuer issues several kinds of JWTs, the validation rules for each kind MUST be **mutually exclusive**. The means to do that is explicit typing with `typ` (<Spec id="rfc8725" sec="3.11" />).
+
+### Tell them apart with typ
+
+OpenID Connect Core does not define a `typ` for ID tokens, so an ID token's `typ` is normally `JWT`, or there is no `typ` at all. A JWT access token always has `at+jwt`, so **a resource server that checks `typ` can reject an ID token**.
+
+The tests in the learning implementation confirm that an ID token signed by the same authorization server with the same key is rejected, even if its `aud` includes the API.
+
+<GoCode file="learn/jose/accesstoken_test.go" region="id-token-rejected" />
+
+<Aside type="caution" title="Reject JWT introspection responses too">
+With <Spec id="rfc9701" />, an introspection response comes back as a JWT with `typ: token-introspection+jwt`. It is also a JWT signed by the same authorization server, so it could be brought in as an access token (<Spec id="rfc9701" sec="8.1" />). If you check `typ`, you can reject this too.
+</Aside>
+
+## Mixing up sub
+
+In <Spec id="rfc9068" sec="2.2" />, `sub` SHOULD be the user's ID in flows that involve a user, and the client's ID for client credentials (a flow with no user). Both are possible, so if **a client can choose its own `client_id` freely**, a malicious client could use the same value as an administrator user as its `client_id`, and the resource server might mistake the token for "the administrator's token" (<Spec id="rfc9700" sec="4.15" />, <Spec id="rfc9068" sec="5" />).
+
+<Spec id="rfc9700" sec="4.15.1" /> says authorization servers SHOULD NOT allow clients to influence their `client_id` or any claim that could be confused with a real user, and that if this cannot be avoided, they MUST provide another means for the resource server to distinguish the two kinds of tokens. On the resource server side, this site recommends that you **not decide "whose permissions these are" from `sub` alone, and also look at `client_id` and the scopes**.
+
+## Comparison with opaque tokens + introspection
+
+Besides **self-contained** access tokens such as JWTs, there are **opaque** (reference) tokens, which are random strings that you look up at the authorization server. For an opaque token, the resource server validates it by asking the authorization server through **introspection** (<Spec id="rfc7662" />).
+
+| | JWT access token (RFC 9068) | Opaque token + introspection (RFC 7662) |
+|---|---|---|
+| How it is validated | The resource server validates the signature and claims itself | The resource server POSTs a query to the authorization server's introspection endpoint (<Spec id="rfc7662" sec="2.1" />) |
+| Communication with the authorization server | Only fetching the JWK Set (can be cached) | In principle, on every request |
+| How revocation is reflected | **Not reflected until the token expires**. Handle it with short lifetimes | Reflected at the time of the query (but delayed if you cache the response, <Spec id="rfc7662" sec="2.2" />) |
+| Resource server's responsibility | Perform **all** of the validation (`typ`, signature, `iss`, `aud`, `exp`, and so on) correctly by itself | The authorization server decides validity. The resource server looks at `active` and the like |
+| Visibility of the contents | Readable by anyone unless encrypted (<Spec id="rfc9068" sec="6" />) | The token itself holds no information |
+| Authentication of the resource server | Not needed | The introspection endpoint MUST require authentication of the caller (<Spec id="rfc7662" sec="4" />) |
+
+With <Spec id="rfc9701" />, you can also receive the introspection response itself as a signed JWT (`Accept: application/token-introspection+jwt`). This JWT is not another representation of the access token, and it is not intended to be used as an access token (<Spec id="rfc9701" sec="5" />).
+
+On which to choose, this site recommends the following approach.
+
+- If you need **immediate revocation** (high-value transactions, administrative operations, and so on), use an opaque token + introspection.
+- If you have **a high request volume and can tolerate a few minutes of revocation delay**, use short-lived JWT access tokens.
+- In either case, clients MUST NOT read the contents of the access token (<Spec id="rfc9068" sec="6" />). Treat the format as something that may change at any time.
+
+Token lifetime and revocation are also covered in [Access tokens and refresh tokens](../../oauth/tokens/).
+
+## Common mistakes
+
+- **Not checking `typ`.** An ID token or a JWT introspection response gets accepted as an access token.
+- **Not checking `aud`, or using the same `aud` for every API.** A token meant for another API can be reused.
+- **Comparing `iss` by prefix or after normalizing it.** Compare `iss` by exact match with the issuer identifier (<Spec id="rfc9068" sec="4" />). A trailing `/` makes a difference too.
+- **Leaving it to the library's defaults and letting tokens without `exp` through.** For JWT access tokens, `exp` is required.
+- **Returning the reason for a validation failure to the client as it is.** Keep the details in the logs, and return `invalid_token` to the client.
+- **A client decodes the access token and uses things like the user name for display.** If you need user information, use the ID token or UserInfo.
+
+## Summary
+
+- RFC 9068 is the common format for JWT access tokens. `typ` is `at+jwt`, and the required claims are `iss`, `exp`, `aud`, `sub`, `client_id`, `iat`, and `jti`.
+- A resource server MUST validate `typ`, `iss` (exact match), `aud` (includes itself), the signature (reject `none`, use the authorization server's keys), and `exp`. If any fails, return `invalid_token`.
+- An ID token looks very much like an access token and may be signed with the same key. Structurally, `typ` is what tells them apart, so you must not skip checking `typ`.
+- If you need immediate revocation, use opaque tokens + introspection. Otherwise, short-lived JWTs are an option.
+
+## What to read next
+
+- [Validating JWT access tokens in a Go API](../../../guides/client/api-token-validation/): middleware built with jwx, and how to return error responses
+- [Validating JWTs safely](../jwt-validation/): validation and attacks common to JWTs in general
+- [ID token validation](../../oidc/id-token/): how an RP handles ID tokens
+- [Access tokens and refresh tokens](../../oauth/tokens/): how to send Bearer tokens, lifetime, and revocation

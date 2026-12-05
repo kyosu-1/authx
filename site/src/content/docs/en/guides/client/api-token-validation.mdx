@@ -1,0 +1,185 @@
+---
+title: Validating JWT access tokens in a Go API
+description: How to protect a Go HTTP API (a resource server) with JWT access tokens (RFC 9068) using github.com/lestrrat-go/jwx/v3. Covers JWKS caching and rate-limited refetching, an algorithm allowlist, validating typ, iss, aud, and exp, authorization by scope, and RFC 6750 error responses, with a focus on what the library does not do for you.
+sidebar:
+  order: 4
+specs: [rfc9068, rfc6750, rfc8725, rfc7515, rfc7517, rfc8414, rfc8693, rfc9110, rfc9700, rfc9701, rfc7662, rfc9449, rfc9728, oidc-core]
+verified: 2026-12-04
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+In this guide, you protect an HTTP API written in Go with the **JWT access tokens** issued by an authorization server. You build middleware that extracts the token from the request's `Authorization: Bearer ...` header, validates the signature and claims, decides authorization by scope, and returns the error the specification calls for when something fails. The library is [`github.com/lestrrat-go/jwx/v3`](https://pkg.go.dev/github.com/lestrrat-go/jwx/v3) (v3.5.1).
+
+How JWT access tokens work, and the basis for the validation steps, is explained in [JWT access tokens (RFC 9068)](../../../protocols/jose/jwt-access-token/). Attacks on JWTs in general are explained in [Validating JWTs safely](../../../protocols/jose/jwt-validation/). This page sticks to "what to configure and how to write it".
+
+<Aside type="note" title="Assumptions">
+- The authorization server issues RFC 9068 JWT access tokens (`typ: at+jwt`), signed with a public-key scheme (here, `ES256`).
+- You know the `issuer` and `jwks_uri` from the authorization server metadata (<Spec id="rfc8414" />).
+- If your access tokens are opaque, use introspection (RFC 7662) instead of this guide.
+</Aside>
+
+## The finished layout
+
+<FileTree>
+- practice/api/jwtmiddleware/
+  - validator.go configuration, JWKS caching, token validation
+  - middleware.go extracting the Bearer token, the authentication and scope middleware, error responses
+  - jwtmiddleware_test.go tests using a fake authorization server (httptest), including a list of tokens that must be rejected
+</FileTree>
+
+The full code is in [practice/api/jwtmiddleware](https://github.com/kyosu-1/authx/tree/main/practice/api/jwtmiddleware).
+
+## What the library does and what your app does
+
+jwx takes care of signature verification, fetching and caching the JWK Set, and checking standard claims. But **the app decides which tokens to accept**. There are several points where jwx's default behavior is not enough.
+
+| Task | Who does it | Source |
+|---|---|---|
+| Parsing the JWS and verifying the signature | Library | <Spec id="rfc7515" sec="5.2" /> |
+| Fetching, caching, and periodically refreshing the JWK Set (`jwk.Cache`) | Library | — |
+| Checking `iss`, `aud`, `exp`, and `nbf` (**only when you pass the options**) | Library | <Spec id="rfc9068" sec="4" /> |
+| Deciding the expected `issuer`, `aud`, and `jwks_uri` in configuration (not from the token's header) | **App** | <Spec id="rfc9068" sec="4" />, <Spec id="rfc8725" sec="3.8" /> |
+| Deciding the accepted algorithms with an allowlist, and matching them against the key's `use`, `alg`, and type | **App** | <Spec id="rfc8725" sec="3.1" /> |
+| Checking that `typ` is `at+jwt` (jwx's `jwt.Parse` does not look at `typ` by default) | **App** | <Spec id="rfc9068" sec="4" /> |
+| Checking that required claims such as `exp` are **present** (jwx lets a token through without `exp` by default) | **App** | <Spec id="rfc9068" sec="2.2" /> |
+| Refetching the JWK Set on an unknown `kid`, and limiting how often | **App** | <Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" /> |
+| Authorization by scope | **App** | <Spec id="rfc9068" sec="4" /> |
+| Error responses with a `WWW-Authenticate` header | **App** | <Spec id="rfc6750" sec="3" /> |
+
+## Steps
+
+<Steps>
+
+1. ### Decide the configuration
+
+   Decide everything about "which tokens this resource server accepts" up front, as configuration.
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="config" />
+
+   - **`Issuer`**: Use the `issuer` from the authorization server metadata **as it is**. `iss` is compared by exact match (<Spec id="rfc9068" sec="4" />), so match even the trailing `/`.
+   - **`JWKSURL`**: The `jwks_uri` from the metadata. Do not take it from the token's `jku` header or the like (<Spec id="rfc8725" sec="3.10" />).
+   - **`Audience`**: The identifier of this API. Use the value agreed with the authorization server (for example, the value the client specifies in the token request's `resource` parameter). Do not reuse the same value across several APIs (<Spec id="rfc9068" sec="5" />).
+   - **`Algorithms`**: Put in only the algorithms the authorization server actually uses.
+   - **`Leeway`**: The leeway for clock skew. Keep it within a few minutes (<Spec id="rfc9068" sec="4" />).
+
+2. ### Set up the JWK Set cache
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="new-validator" />
+
+   The key points are as follows.
+
+   - **Reject `none` and HMAC as configuration mistakes.** An API that verifies with a public-key JWK Set has no need for shared-secret algorithms. If they are in the allowlist, they become the entry point for the algorithm confusion attack (<Spec id="rfc8725" sec="2.1" />).
+   - **`jwk.Cache` periodically refetches the JWK Set, following HTTP `Cache-Control`.** `WithMinInterval` and `WithMaxInterval` keep that interval between 15 minutes and 24 hours. The upper bound is there so that you do not keep trusting a key that the authorization server has **removed** from the JWK Set.
+   - **Pass `WithStrictKeySetParsing(false)`.** By default in jwx v3, if even one key in the JWK Set cannot be parsed (such as a new key type), loading the whole JWK Set fails. <Spec id="rfc7517" sec="5" /> says keys you do not understand SHOULD be ignored, so this matches that. Even if the authorization server adds a new key type in the future, your API does not stop.
+   - **`Register` waits until the first fetch completes.** If the JWK Set cannot be fetched at startup, it fails with an error and stops startup.
+
+3. ### Decide how to select keys yourself
+
+   jwx also has an option, `jws.WithKeySet`, that lets you validate just by passing a JWK Set. But then how keys are selected stays implicit (whether `kid` is required, what to do when the key has no `alg`, whether to refetch on an unknown `kid`). In this guide, you implement `jws.KeyProvider` and **spell out every step of selecting a key from the token's header**.
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="key-provider" />
+
+   - **Check `alg` against the allowlist** (<Spec id="rfc8725" sec="3.1" />). `none`, `HS256`, and `RS256` when it is not allowed all stop here.
+   - **Look for keys only in the JWK Set at the configured `jwks_uri`.** The `jku`, `x5u`, and `jwk` headers are not looked at.
+   - **If an unknown `kid` arrives, refetch the JWK Set**, but at most once per `MinRefreshInterval` (1 minute by default). `jwk.Cache.Refresh` itself has no rate limit, so if someone sends a large number of random `kid` values, each one triggers a request to the authorization server.
+   - **Check that the key is for signing and is usable with the token's `alg`.** Keys whose `use` is `enc`, keys whose JWK `alg` differs from the token's `alg`, and keys of the wrong type (such as an RSA key with `ES256`) are not used. A key is used with only one algorithm (<Spec id="rfc8725" sec="3.1" />). An RSA key whose JWK has no `alg` is not used when the allowlist contains both `RS256` and `PS256`, because it cannot be decided which one the key is for.
+
+4. ### Validate the token
+
+   <GoCode file="practice/api/jwtmiddleware/validator.go" region="validate" />
+
+   - **Check `typ` first.** jwx's `jwt.Parse` does not check `typ` by default, so you check it yourself. If it is not `at+jwt`, the token is a different kind of JWT, such as an ID token (<Spec id="rfc9068" sec="4" />). The signature has not been verified at this point, but all you look at here is a "reason to reject", so that is fine. If `typ` is wrong, the token is rejected even when the signature is valid, and if `typ` is right but the signature is wrong, the token is rejected in the next step.
+   - **`jwt.WithIssuer` checks for an exact match, and `jwt.WithAudience` checks that `aud` contains the value.** These are checked only when you pass the options.
+   - **Do not forget `jwt.WithRequiredClaim(jwt.ExpirationKey)`.** jwx rejects a token whose `exp` has **passed**, but by default it accepts a token that has **no** `exp`. In a JWT access token, `exp` is required (<Spec id="rfc9068" sec="2.2" />). A test (`TestJWXDoesNotRequireExpByDefault`) confirms this default behavior.
+   - `sub`, `iat`, `jti`, and `client_id` are also claims that <Spec id="rfc9068" sec="2.2" /> makes required, so check that they are present (<Spec id="rfc9701" sec="8.1" />).
+   - `scope` is a space-separated string (<Spec id="rfc8693" sec="4.2" />).
+
+5. ### Extract the token from the Authorization header
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="bearer" />
+
+   - You receive the token in `Authorization: Bearer <token>`. A resource server MUST support this method (<Spec id="rfc6750" sec="2.1" />).
+   - The name of the authentication scheme (`Bearer`) is case-insensitive (<Spec id="rfc9110" sec="11.1" />). `bearer` is accepted too.
+   - This middleware does not accept tokens in a URL query parameter (`?access_token=...`). A token in the query ends up in logs and history. <Spec id="rfc9700" sec="4.3.2" /> says clients MUST NOT pass access tokens in the URI query.
+
+6. ### Write the authentication middleware
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="authenticate" />
+
+   Choose the error response for each case, following <Spec id="rfc6750" sec="3.1" />.
+
+   | Situation | Status | `WWW-Authenticate` | Source |
+   |---|---|---|---|
+   | No credentials (no header, or another scheme such as `Basic`) | 401 | `Bearer realm="photos"` (no error code) | The last paragraph of <Spec id="rfc6750" sec="3.1" />: SHOULD NOT include error information |
+   | The `Authorization: Bearer` syntax is malformed | 400 | `error="invalid_request"` | <Spec id="rfc6750" sec="3.1" />: SHOULD respond with 400 |
+   | The token is invalid (expired, bad signature, wrong `aud`, and so on) | 401 | `error="invalid_token"` | <Spec id="rfc6750" sec="3.1" />, <Spec id="rfc9068" sec="4" />: `invalid_token` is a MUST |
+   | The token is valid but the scope is insufficient | 403 | `error="insufficient_scope", scope="..."` | <Spec id="rfc6750" sec="3.1" />: SHOULD respond with 403, and MAY include `scope` |
+
+   **Leave the reason for a validation failure only in the logs, and return only a fixed message to the client.** Details such as "bad signature" or "wrong `aud`" are hints for an attacker. Also, make sure you do not write the token itself to the logs.
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="challenge" />
+
+   The characters allowed in a `WWW-Authenticate` value are defined (<Spec id="rfc6750" sec="3" />). If you embed a token or error details, quotation marks and the like can break the syntax, so use only fixed strings.
+
+7. ### Authorize by scope
+
+   <GoCode file="practice/api/jwtmiddleware/middleware.go" region="require-scope" />
+
+   Even when a token is valid, it does not necessarily have the scope the request needs. You use claims related to authorization, such as `scope`, to decide whether to permit the request (SHOULD, <Spec id="rfc9068" sec="4" />).
+
+8. ### Wire it into the routing
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="wiring" />
+
+   Wrap every endpoint with `Authenticate`, and specify the required scope for each endpoint with `RequireScope`. So that you never create "an endpoint where authentication was forgotten", we recommend wrapping the whole API rather than adding it one endpoint at a time.
+
+9. ### Write the attack tests
+
+   Test not only the success case but also that **every token that must not be accepted is rejected**. Stand up the fake authorization server with `httptest`, and generate the keys inside the test.
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="rejected-tokens-test" />
+
+   For the error response headers, check that they match as exact strings.
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="challenge-test" />
+
+   Also test that you keep up with key rotation, and that refetching is rate-limited.
+
+   <GoCode file="practice/api/jwtmiddleware/jwtmiddleware_test.go" region="rotation-test" />
+
+</Steps>
+
+## Checklist
+
+- [ ] `Issuer` and `JWKSURL` are configured from the authorization server metadata (not decided from the token's header)
+- [ ] `Audience` is a value specific to this API, and you check that `aud` contains it
+- [ ] The algorithm allowlist does not include `none` or HMAC
+- [ ] You check that `typ` is `at+jwt` (or `application/at+jwt`)
+- [ ] `exp` is required (it is not required by jwx's defaults)
+- [ ] Refetching the JWK Set on an unknown `kid` has a rate limit
+- [ ] Periodic refresh of the JWK Set has a maximum interval (so a removed key is not used forever)
+- [ ] No credentials, a malformed request, an invalid token, and insufficient scope get different statuses and `WWW-Authenticate` values
+- [ ] The reason for a validation failure and the token are not returned to the client, and the token is not logged
+- [ ] There are tests for tokens that must be rejected (expired, no `exp`, a different `aud` or `iss`, wrong `typ`, `alg: none`, a swap to HS256, an unknown key)
+
+## Before you take this to production
+
+<Aside type="caution" title="Check before going to production">
+- **Revocation is not reflected until the token expires.** A JWT access token is self-contained, so even if you revoke it at the authorization server, this middleware keeps accepting it until it expires. Shorten the lifetime of access tokens, or use introspection (<Spec id="rfc7662" />) on endpoints that need immediate revocation.
+- **Sender-constrained tokens (DPoP, mTLS) are not supported.** If the authorization server issues tokens sender-constrained with DPoP (<Spec id="rfc9449" />), the token is sent as `Authorization: DPoP ...`, and you need to validate a DPoP proof on every request. <Spec id="rfc9700" sec="4.9.3" /> says you SHOULD use sender-constrained tokens to prevent token reuse.
+- **Treat tokens as secrets.** A resource server MUST NOT store or transmit access tokens in plain text (<Spec id="rfc9700" sec="4.9.3" />). Check that the `Authorization` header does not remain in access logs or error reports.
+- **Synchronize the clock.** The `exp` decision depends on the server's clock. Sync the time with NTP or the like, and keep the leeway within a few minutes.
+- **If you have more than one authorization server**, create a `Validator` for each issuer, and keep the keys and validation rules separate per `iss`. Do not accept a token that claims to be from another issuer using one issuer's key (<Spec id="rfc8725" sec="3.8" />).
+- **If your API publishes Protected Resource Metadata** (<Spec id="rfc9728" />), you can add the `resource_metadata` parameter to `WWW-Authenticate` so that clients can find the metadata (<Spec id="rfc9728" sec="5.1" />).
+</Aside>
+
+## What to read next
+
+- [JWT access tokens (RFC 9068)](../../../protocols/jose/jwt-access-token/): the basis for the validation steps, and mixing up ID tokens
+- [Validating JWTs safely](../../../protocols/jose/jwt-validation/): attacks and countermeasures for JWTs in general, and key rotation
+- [Access tokens and refresh tokens](../../../protocols/oauth/tokens/): how to send Bearer tokens, lifetime, and revocation
+- The whole practical example: [`practice/api/jwtmiddleware`](https://github.com/kyosu-1/authx/tree/main/practice/api/jwtmiddleware)

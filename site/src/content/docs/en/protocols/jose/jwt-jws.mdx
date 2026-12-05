@@ -1,0 +1,287 @@
+---
+title: JWT, JWS, and JWK basics
+description: A JWT is signed JSON, not encrypted JSON. This page explains the structure of JWS Compact Serialization, base64url, JOSE headers and claims, JWK and JWK Sets, and how to choose a signature algorithm, by decoding the example from RFC 7515.
+sidebar:
+  order: 1
+specs: [rfc7515, rfc7516, rfc7517, rfc7518, rfc7519, rfc8037, rfc9864, rfc8725, rfc9068]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+A **JWT** (JSON Web Token, pronounced "jot") is JSON that says who issued a piece of information, who it is about, who it is for, and how long it is valid. A **signature** is attached so that tampering can be detected. JWTs are used all over authentication and authorization, for example as OAuth access tokens and OpenID Connect ID tokens.
+
+To handle JWTs safely, you need to know the specifications underneath: **JWS** (the signature format), **JWK** (the key format), and **JWA** (the list of algorithms). This page walks through how they fit together by decoding an example from the specification.
+
+<Aside type="tip" title="What you will learn">
+- What each of JWT, JWS, JWE, JWK, and JWA specifies
+- What each part of a string like `xxxxx.yyyyy.zzzzz` contains
+- That **a JWT is not encrypted** (anyone can read its contents)
+- What the JOSE header parameters `alg`, `kid`, `typ`, and `crit` mean, and what the main claims mean
+- What a JWK Set (JWKS) looks like, and how to choose a signature algorithm
+</Aside>
+
+## JOSE: the family of specifications behind JWT
+
+The specifications around JWT are collectively called **JOSE** (JavaScript Object Signing and Encryption). Each one has a different role.
+
+| Specification | Name | What it defines |
+|---|---|---|
+| <Spec id="rfc7515" /> | JWS (JSON Web Signature) | A format for attaching a **signature** (or MAC) to data such as JSON |
+| <Spec id="rfc7516" /> | JWE (JSON Web Encryption) | A format for **encrypting** data |
+| <Spec id="rfc7517" /> | JWK (JSON Web Key) | A format for **representing keys such as public keys in JSON**, and a set of them (a JWK Set) |
+| <Spec id="rfc7518" /> | JWA (JSON Web Algorithms) | The **algorithm names** such as `RS256` and `ES256`, and how to use them |
+| <Spec id="rfc7519" /> | JWT (JSON Web Token) | A format for carrying **claims** such as `iss` and `exp` in a JWS or JWE |
+| <Spec id="rfc8037" /> | — | How to use keys such as Ed25519 (`OKP`) and EdDSA signatures in JOSE |
+| <Spec id="rfc9864" /> | — | An update that makes algorithm names "fully specified" (`EdDSA` → `Ed25519`, and so on) |
+| <Spec id="rfc8725" /> | JWT BCP | Best practices for using JWTs safely |
+
+In one sentence: **a JWT is a JSON claims set that is signed with JWS (or encrypted with JWE)**. <Spec id="rfc7519" sec="1" /> says a JWT is always represented using the **Compact Serialization** of a JWS or a JWE. Almost all JWTs in actual use are JWSs, that is, signed.
+
+## The big picture: who signs and who verifies
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant I as Issuer<br/>(authorization server / IdP)
+    participant C as Client
+    participant V as Verifier<br/>(API / RP)
+
+    Note over I: The private key never leaves the issuer
+    I->>I: Build the claims JSON and<br/>sign it with the private key (JWS)
+    I-->>C: Issue the JWT
+    C->>V: Send the JWT
+    V->>I: Fetch the public keys (JWK Set)<br/>(and cache them)
+    Note over V: Pick the key by the header's kid,<br/>then verify the signature and claims
+```
+
+The issuer **signs with a private key** and **publishes the matching public keys as a JWK Set**. A verifier checks the signature with the public key. Public keys can be seen by anyone, so no matter how many verifiers there are, you never have to distribute a secret.
+
+## Structure of JWS Compact Serialization
+
+A JWT is a string made of three parts separated by periods (<Spec id="rfc7515" sec="7.1" />).
+
+```
+BASE64URL(UTF8(JWS Protected Header)) . BASE64URL(JWS Payload) . BASE64URL(JWS Signature)
+             header                              payload                  signature
+```
+
+| Part | Contents | Example |
+|---|---|---|
+| Header | JSON that holds the signing algorithm, the key ID, and so on (the **JOSE header**) | `{"alg":"ES256","kid":"k1"}` |
+| Payload | The data being signed. For a JWT, this is the claims JSON (the **JWT Claims Set**) | `{"iss":"https://as.example","exp":...}` |
+| Signature | The bytes of the signature (or MAC) over "header.payload" | 64 bytes of binary, for example |
+
+What is signed (the **JWS Signing Input**) is the string `header.payload` **exactly as it is after base64url encoding** (<Spec id="rfc7515" sec="2" />). It is not a re-formatted version of the decoded JSON. This is why you can verify a signature without worrying about differences in JSON whitespace or member order.
+
+<Aside type="note" title="A JWE has five parts">
+The Compact Serialization of an encrypted JWT (JWE) has **five** parts separated by periods (<Spec id="rfc7516" sec="3.1" />). You can tell a JWS from a JWE by the number of parts (<Spec id="rfc7516" sec="9" />). This page and the pages that follow deal with signed JWTs (JWS).
+</Aside>
+
+### base64url
+
+The **base64url** encoding used for each part differs slightly from ordinary Base64 (<Spec id="rfc7515" sec="2" />).
+
+| | Ordinary Base64 | base64url (JOSE) |
+|---|---|---|
+| Characters 62 and 63 | `+` and `/` | `-` and `_` (safe to put in a URL as is) |
+| Trailing padding `=` | Added | **Not added** |
+| Line breaks and whitespace | Included by some implementations | **Not included** |
+
+In Go, `base64.RawURLEncoding` matches this. If you decode with the standard `base64.StdEncoding` or with the padded `URLEncoding`, decoding can fail, or you may accept malformed input, so be careful.
+
+## Decoding a real example (RFC 7515 Appendix A.3)
+
+<Spec id="rfc7515" sec="A.3" /> contains an example of a JWS signed with ES256 (ECDSA P-256 + SHA-256). Here is the string (line breaks added for readability).
+
+```
+eyJhbGciOiJFUzI1NiJ9
+.
+eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ
+.
+DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q
+```
+
+Taking it apart shows the following.
+
+<Steps>
+
+1. **The header**, decoded from base64url, is just JSON: `{"alg":"ES256"}`.
+
+2. **The payload** can also be decoded by anyone, without any key.
+
+   ```json
+   {"iss":"joe",
+    "exp":1300819380,
+    "http://example.com/is_root":true}
+   ```
+
+   In the actual data, the line endings are CRLF (`\r\n`), and the signed bytes include those line breaks and spaces as they are. The `exp` value `1300819380` is a number of seconds since January 1, 1970 (a **NumericDate**, <Spec id="rfc7519" sec="2" />), and it means 2011-03-22T18:43:00Z.
+
+3. **The signature** is 64 bytes. An ES256 signature is defined as the ECDSA R and S values concatenated at 32 bytes each, not as ASN.1 DER (<Spec id="rfc7518" sec="3.4" />).
+
+4. What is signed is the encoded string as it is, `eyJhbGciOiJFUzI1NiJ9.eyJpc3Mi...`. If you verify it with the public key in <Spec id="rfc7515" sec="A.3" />, you can confirm that the signature is valid.
+
+5. However, **whether to accept it as a JWT is a separate question**. `exp` is in 2011, so if you verify it today, you MUST reject it as expired (<Spec id="rfc7519" sec="4.1.4" />).
+
+</Steps>
+
+The test in the learning implementation turns these steps directly into code.
+
+<GoCode file="learn/jose/decode_test.go" region="decode-a3" />
+
+## A JWT is not encrypted
+
+As you saw above, the header and payload of a signed JWT are **only base64url-encoded**, so anyone can read them. A signature guarantees that **the token has not been tampered with** and **who created it**. It does not **hide the contents**.
+
+- If a JWT carries privacy-sensitive information, you MUST take measures so that it does not leak to unintended parties (<Spec id="rfc7519" sec="12" />). The specification lists approaches such as using an encrypted JWT, sending it only over TLS, or not including the information at all. The easiest is not to include it.
+- Do not put passwords, API keys, or detailed personal information in a JWT payload. Tokens end up in unexpected places such as logs, browser developer tools, and error reports.
+- If you want to hide the contents, use JWE. If you need both signing and encryption, you normally **sign first, then encrypt** (<Spec id="rfc7519" sec="11.2" />).
+
+<Aside type="caution" title="Clients do not read the contents of access tokens">
+Just because "anyone can read it" does not mean an OAuth client should decode an access token and depend on what is inside. <Spec id="rfc9068" sec="6" /> says clients MUST NOT inspect the contents of access tokens. The format of an access token can change at any time, depending on the needs of the authorization server and the resource server.
+</Aside>
+
+## The JOSE header
+
+The header holds information about **how to handle** the payload. The main parameters are as follows.
+
+| Parameter | Meaning | Notes | Source |
+|---|---|---|---|
+| `alg` | The signature (MAC) algorithm | **MUST** be present. A case-sensitive string | <Spec id="rfc7515" sec="4.1.1" /> |
+| `kid` | The key ID | A **hint** the verifier uses to find the key in a JWK Set | <Spec id="rfc7515" sec="4.1.4" /> |
+| `typ` | The media type of this whole JWS | JWS implementations ignore it; the application uses it. Omitting the `application/` prefix is RECOMMENDED | <Spec id="rfc7515" sec="4.1.9" /> |
+| `cty` | The media type of the payload | Use `JWT` when you put a JWT inside a JWT (a Nested JWT) | <Spec id="rfc7515" sec="4.1.10" />, <Spec id="rfc7519" sec="5.2" /> |
+| `crit` | A list of extension parameters that "MUST be understood" | If any are not understood, the JWS is invalid | <Spec id="rfc7515" sec="4.1.11" /> |
+| `jku` | The URL of the public keys (a JWK Set) | An attacker can write anything here. **Verifiers do not trust it** | <Spec id="rfc7515" sec="4.1.2" /> |
+| `jwk` | The public key itself | Same as above | <Spec id="rfc7515" sec="4.1.3" /> |
+| `x5u` | The URL of an X.509 certificate | Same as above | <Spec id="rfc7515" sec="4.1.5" /> |
+
+The header is data that **you cannot trust until you have verified the signature**. In particular, `alg` and `kid` decide "how to verify", yet an attacker can rewrite them. A verifier must not "do what the header says". It needs to "check that the header matches what it has allowed". Specific attacks and defenses are covered in [Validating JWTs safely](../jwt-validation/).
+
+<Aside type="note" title="typ is used to prevent mixing up kinds of tokens">
+`typ` is used as a marker so you do not **mix up different kinds of JWTs that look alike**, such as an ID token and an access token (explicit typing, <Spec id="rfc8725" sec="3.11" />). For example, a JWT access token MUST have the media type `application/at+jwt` in `typ`, and the actual value SHOULD be `at+jwt`, with `application/` omitted (<Spec id="rfc9068" sec="2.1" />). A `typ` value is a media type, so it is case-insensitive, and a value that does not contain `/` MUST be treated as if `application/` were prefixed to it (<Spec id="rfc7515" sec="4.1.9" />).
+</Aside>
+
+## JWT claims
+
+Each member of the payload JSON (each `"iss": "..."`) is called a **claim**. <Spec id="rfc7519" sec="4.1" /> registers the commonly used claims.
+
+| Claim | Meaning | Value | Source |
+|---|---|---|---|
+| `iss` | Issuer | A case-sensitive string | <Spec id="rfc7519" sec="4.1.1" /> |
+| `sub` | Subject: who the token is about | Unique within the issuer, or globally unique | <Spec id="rfc7519" sec="4.1.2" /> |
+| `aud` | Audience: the intended recipients | A string, or an array of strings | <Spec id="rfc7519" sec="4.1.3" /> |
+| `exp` | Expiration time | A NumericDate. **The token MUST NOT be accepted at or after this time** | <Spec id="rfc7519" sec="4.1.4" /> |
+| `nbf` | The time the token becomes valid (not before) | A NumericDate. The token MUST NOT be accepted before this time | <Spec id="rfc7519" sec="4.1.5" /> |
+| `iat` | Issued-at time | A NumericDate | <Spec id="rfc7519" sec="4.1.6" /> |
+| `jti` | A unique ID for the token | Can be used to detect replay | <Spec id="rfc7519" sec="4.1.7" /> |
+
+It may be surprising, but **RFC 7519 itself does not make any claim mandatory** (<Spec id="rfc7519" sec="4.1" />). Which claims are required, and how to validate them, is decided by the specification that uses the JWT, such as the OpenID Connect ID token or the JWT access token in <Spec id="rfc9068" />. So "I verified it with a JWT library" does not mean all the checks your use case needs are in place.
+
+On the other hand, the requirements on the verifying side are clear.
+
+- If `aud` is present and you are not in it, you MUST reject the token (<Spec id="rfc7519" sec="4.1.3" />).
+- If `exp` has passed, you MUST reject the token. You MAY allow a small leeway, normally no more than a few minutes, to account for clock skew (<Spec id="rfc7519" sec="4.1.4" />).
+- Unless the specification for your use case says otherwise, you MUST ignore claims you do not understand (<Spec id="rfc7519" sec="4" />).
+
+## JWK and JWK Set
+
+A **JWK** is a format for representing a key in JSON (<Spec id="rfc7517" />). The issuer publishes the public keys used to verify signatures as a **JWK Set** (JWKS). Here is the example from <Spec id="rfc7517" sec="A.1" /> (`n` is shortened because it is long).
+
+```json
+{"keys":
+  [
+    {"kty":"EC",
+     "crv":"P-256",
+     "x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+     "y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+     "use":"enc",
+     "kid":"1"},
+    {"kty":"RSA",
+     "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx...",
+     "e":"AQAB",
+     "alg":"RS256",
+     "kid":"2011-04-29"}
+  ]
+}
+```
+
+| Member | Meaning | Source |
+|---|---|---|
+| `keys` | An array of JWKs. MUST be present in a JWK Set | <Spec id="rfc7517" sec="5" /> |
+| `kty` | The key type (`RSA`, `EC`, `OKP`, and so on). MUST be present | <Spec id="rfc7517" sec="4.1" /> |
+| `use` | The intended use: `sig` (signature) or `enc` (encryption) | <Spec id="rfc7517" sec="4.2" /> |
+| `alg` | The algorithm intended for use with this key. OPTIONAL | <Spec id="rfc7517" sec="4.4" /> |
+| `kid` | The key ID. Used to pick the right key when keys are rotated | <Spec id="rfc7517" sec="4.5" /> |
+| `n`, `e` | The values of an RSA public key | <Spec id="rfc7518" sec="6.3.1" /> |
+| `crv`, `x`, `y` | The values of an elliptic curve public key | <Spec id="rfc7518" sec="6.2.1" /> |
+
+The first key in this example has `"use":"enc"`, that is, it is for **encryption**, so you must not use it to verify signatures. A verifier picks a key by looking at `use` and `alg` as well as `kid`.
+
+There are two points to keep in mind when you load a JWK Set.
+
+- You SHOULD ignore keys of a type you do not understand (an unknown `kty`, for example) (<Spec id="rfc7517" sec="5" />). This keeps verifiers from breaking when an issuer adds a new kind of key to its JWK Set.
+- A verifier receives **only public keys**. A JWK that contains private key parameters (such as `d` for RSA or EC) is itself an incident. Private keys MUST be protected from disclosure (<Spec id="rfc7517" sec="9.2" />).
+
+The learning implementation checks that a key is valid when it loads a JWK. For RSA, the key must be at least 2048 bits (<Spec id="rfc7518" sec="3.3" />). For EC, it checks that the point is on the curve.
+
+<GoCode file="learn/jose/jwk.go" region="parse-jwk" />
+
+## Signature algorithms (JWA)
+
+The names that go in `alg` are defined in <Spec id="rfc7518" sec="3.1" /> and elsewhere. Here are the common ones.
+
+| `alg` | Scheme | Key | Implementation requirement | Notes |
+|---|---|---|---|---|
+| `RS256` | RSASSA-PKCS1-v1_5 + SHA-256 | RSA (2048 bits or more) | Recommended | The most widely used. <Spec id="rfc9068" sec="2.1" /> requires authorization servers and resource servers to support it |
+| `PS256` | RSASSA-PSS + SHA-256 | RSA (2048 bits or more) | Optional | A newer RSA signature scheme than RS256 |
+| `ES256` | ECDSA P-256 + SHA-256 | EC (P-256) | Recommended+ | Small signatures. The signature is R and S concatenated, 64 bytes |
+| `Ed25519` | EdDSA (Ed25519) | OKP (Ed25519) | Optional | A "fully specified" name defined in <Spec id="rfc9864" sec="2.2" /> |
+| `EdDSA` | EdDSA (the curve is determined by the key) | OKP | Deprecated | Defined in <Spec id="rfc8037" sec="3.1" />. Changed to **Deprecated** in <Spec id="rfc9864" sec="4.1.2" /> |
+| `HS256` | HMAC + SHA-256 | Shared secret (256 bits or more) | Required | The issuer and the verifier hold the same key |
+| `none` | No signature | None | Optional | **MUST NOT be accepted by default** (<Spec id="rfc7518" sec="3.6" />) |
+
+In the implementation requirement column, the values are those of <Spec id="rfc7518" sec="3.1" /> except for `Ed25519` and `EdDSA`. The `+` in "Recommended+" means the requirement is expected to become stronger in a future version.
+
+On the verifying side, the learning implementation supports `RS256`, `PS256`, `ES256`, and `Ed25519` (plus `EdDSA` for compatibility). For each one, it calls the standard library's verification function with the parameters the specification defines.
+
+<GoCode file="learn/jose/jws.go" region="algorithms" />
+
+### Which one to choose
+
+This site recommends **public-key schemes (`ES256`, `RS256`, `PS256`, `Ed25519`)**.
+
+- **A MAC such as `HS256` requires you to give the same secret key to the verifiers too.** Any verifier that holds the key can create tokens that cannot be told apart from genuine ones (<Spec id="rfc7515" sec="10.5" />). If the issuer and the verifier are separate systems, use a public-key scheme. <Spec id="rfc9068" sec="2.1" /> also RECOMMENDS public-key schemes for JWT access tokens.
+- **Check what the other side supports.** In the OAuth and OpenID Connect world, `RS256` is the most widely supported. If you are free to choose, `ES256` and `Ed25519` are good options, because both the keys and the signatures are small and easy to handle.
+- **`Ed25519` and `EdDSA` are treated as different names.** So that `alg` alone determines the algorithm uniquely, <Spec id="rfc9864" /> defines `Ed25519`, which specifies the curve, and deprecates `EdDSA`, which leaves the curve to the key (Deprecated means new deployments SHOULD use the replacement instead, <Spec id="rfc9864" sec="4.4" />). The way keys are represented does not change (<Spec id="rfc9864" sec="5" />). Some libraries treat the two as different algorithms, so put the name the other side actually uses in your allowlist.
+
+<Aside type="note" title="ES256 was fully specified from the start">
+What <Spec id="rfc9864" /> took issue with is algorithm names like `EdDSA`, whose **meaning changes depending on the key**. The JOSE `ES256` already fixes "P-256 and SHA-256", so it was fully specified all along (<Spec id="rfc9864" sec="2.1" />). For RSA signatures such as `RS256` and `PS256`, opinions differ on whether they count as fully specified, because the key length is not fixed. However, <Spec id="rfc9864" /> excludes them from the update, so you can keep using them as they are (<Spec id="rfc9864" sec="6.1" />).
+</Aside>
+
+## Common misunderstandings
+
+- **"It is a JWT, so it is safe."** JWT is only a format. Whether it is safe depends on whether the verifier correctly checks the signature, the algorithm, `iss`, `aud`, `exp`, and `typ`.
+- **"A JWT is encrypted."** A signed JWT can be read by anyone. Do not put secrets in it.
+- **"Decide how to verify by looking at the header's `alg`."** The verifier decides how to verify, and the header is only checked against that decision. If you do it the other way around, `alg: none` and algorithm confusion attacks go through.
+- **"Verify the signature against the decoded and re-formatted JSON."** What is signed is the encoded `header.payload`, exactly as it is.
+- **"RFC 7519 decides which claims are mandatory."** What is mandatory is decided by the specification for each use, such as ID tokens and JWT access tokens.
+
+## Summary
+
+- A JWT is a claims JSON represented in the Compact Serialization of a JWS (signed) or a JWE (encrypted). The one you usually see is a JWS, made of three parts: `header.payload.signature`.
+- Each part is only base64url-encoded (`-` and `_`, no padding), so **anyone can read it**. The signature is there to detect tampering and to confirm the issuer.
+- An attacker can rewrite the header's `alg` and `kid`. The verifier checks that they match the algorithms and keys it has decided on itself.
+- Which claims are mandatory is decided by the specification for each use.
+- Public keys are distributed in a JWK Set. Choose a public-key signature algorithm, and do not accept `none`.
+
+## What to read next
+
+- [Validating JWTs safely](../jwt-validation/): the verification steps, and attacks such as `alg: none`, algorithm confusion, and `kid` / `jku` injection
+- [JWT access tokens (RFC 9068)](../jwt-access-token/): JWTs as access tokens, and mixing them up with ID tokens
+- [ID token validation](../../oidc/id-token/): how an RP validates an OpenID Connect ID token
+- The whole learning implementation: [`learn/jose`](https://github.com/kyosu-1/authx/tree/main/learn/jose)

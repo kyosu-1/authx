@@ -4,7 +4,7 @@ description: JWT 形式の OAuth アクセストークンの標準プロファ�
 sidebar:
   order: 3
 specs: [rfc9068, rfc6749, rfc7515, rfc7519, rfc8725, rfc6750, rfc8707, rfc8414, rfc8693, rfc9700, rfc7662, rfc9701, oidc-core]
-verified: 2026-12-04
+verified: 2026-12-06
 audience: both
 ---
 
@@ -229,7 +229,7 @@ OpenID Connect Core は ID トークンの `typ` を定めていないので、I
 
 - RFC 9068 は JWT アクセストークンの共通形式で、`typ` は `at+jwt`、必須クレームは `iss`・`exp`・`aud`・`sub`・`client_id`・`iat`・`jti`。
 - リソースサーバーは `typ`・`iss`（完全一致）・`aud`（自分を含む）・署名（`none` 拒否、認可サーバーの鍵）・`exp` を検証しなければならない。失敗したら `invalid_token`。
-- ID トークンはアクセストークンとよく似ていて、同じ鍵で署名されることもある。区別できるのは `typ` だけなので、`typ` の確認を省略してはいけない。
+- ID トークンはアクセストークンとよく似ていて、同じ鍵で署名されることもある。形式の上で両者を区別する手がかりは `typ` なので、`typ` の確認を省略してはいけない。
 - 即時の取り消しが必要なら参照型 + イントロスペクション、そうでなければ短命な JWT が選択肢になる。
 
 ## 次に読む

@@ -1,0 +1,264 @@
+---
+title: Validating JWTs safely
+description: Validating a JWT takes more than checking that the signature is correct. This page covers the algorithm allowlist, key selection, and checking typ, iss, aud, and exp, with the basis in RFC 7515, RFC 7519, and RFC 8725 (the JWT BCP), and with tests that reproduce attacks such as alg=none, algorithm confusion, and kid / jku injection. It also covers keeping up with key rotation.
+sidebar:
+  order: 2
+specs: [rfc7515, rfc7517, rfc7518, rfc7519, rfc8725, rfc8725bis, jose-deprecate-none-rsa15, rfc8414, rfc9068, oidc-core]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+Most JWT vulnerabilities occur on the **verifying side**. The signature mechanism itself was not broken. The causes are gaps in the verification steps: "the token's header said how to verify it, and the verifier did what it said", or "the signature was checked, but nobody checked who the token was meant for".
+
+This page explains what the receiving side of a JWT (an API or an RP) should check, and in what order, with the basis in the specifications and with tests that reproduce the attacks. For the structure of a JWT itself, see [JWT, JWS, and JWK basics](../jwt-jws/).
+
+<Aside type="tip" title="What you will learn">
+- What to check when validating a JWT (format, algorithm, key, signature, `typ`, `iss`, `aud`, `exp`), and in what order
+- How the main attacks work and how to stop them: `alg: none`, algorithm confusion, and abuse of `kid` / `jku`
+- How a verifier keeps up with key rotation
+- What the revised JWT BCP (in progress) adds
+</Aside>
+
+## The big picture of validation
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client<br/>(or attacker)
+    participant V as Verifier<br/>(API / RP)
+    participant I as Issuer's jwks_uri
+
+    C->>V: Send the JWT
+    Note over V: 1. Check the format<br/>(three parts, base64url, JSON)
+    Note over V: 2. Is alg in the allowlist?
+    V->>I: 3. Look up the key (refetch if it is not in<br/>the cache and the kid is unknown)
+    I-->>V: JWK Set
+    Note over V: 4. Verify the signature
+    Note over V: 5. Check typ
+    Note over V: 6. Check iss, aud, exp, and nbf
+    Note over V: 7. Required claims for the use case,<br/>and the authorization decision
+```
+
+The key point is that **the verifier decides how to verify (the algorithm, the key, and the expected `iss` and `aud`) before it receives the token**. An attacker can write the token's header and claims freely, so you must not change how you verify based on them.
+
+| Step | What to check | Source | Learning implementation |
+|---|---|---|---|
+| 1 | It is Compact Serialization (three parts), it is valid base64url and UTF-8 JSON, and you understand `crit` | <Spec id="rfc7515" sec="5.2" /> steps 1–7 | `ParseCompact` |
+| 2 | `alg` is an algorithm you have allowed | <Spec id="rfc7515" sec="5.2" />, <Spec id="rfc8725" sec="3.1" /> | `Verify` |
+| 3 | From the issuer's JWK Set, pick a key whose `kid`, `use`, `alg`, and key type match | <Spec id="rfc8725" sec="3.8" />, <Spec id="rfc8725" sec="3.10" /> | `VerifyWithSet`, `Candidates` |
+| 4 | The signature is correct | <Spec id="rfc7515" sec="5.2" /> step 8 | `verifySignature` |
+| 5 | `typ` is the kind you expect | <Spec id="rfc8725" sec="3.11" /> | `ParseAndValidate` |
+| 6 | `iss` is the expected issuer, `aud` includes you, and `exp` and `nbf` are valid | <Spec id="rfc8725" sec="3.8" />, <Spec id="rfc8725" sec="3.9" />, <Spec id="rfc7519" sec="4.1.4" /> | `Claims.Validate` |
+| 7 | Required claims for the use case (ID token, access token, and so on) | The specification for each use | `ValidateAccessToken` and others |
+
+## Step by step
+
+### 1. Check the format
+
+Steps 1–7 of <Spec id="rfc7515" sec="5.2" /> roughly say: split the token into three parts, strictly decode each as base64url, and confirm that the header is a valid UTF-8 JSON object. The base64url parts must not contain line breaks, whitespace, and so on (steps 2, 6, and 7). Also, if the header's `crit` lists an extension you do not understand, the JWS is invalid (step 5, <Spec id="rfc7515" sec="4.1.11" />).
+
+<GoCode file="learn/jose/jws.go" region="parse" />
+
+When `ParseCompact` returns, the signature has not been verified yet. At this stage, the header and payload are "data that an attacker may have written".
+
+<Aside type="caution" title="Go's encoding/json does not distinguish case in member names">
+Comparison of JOSE header member names (`alg`, `typ`, and so on) and claim names MUST be done as exact, case-sensitive matches (<Spec id="rfc7515" sec="5.3" />, <Spec id="rfc7519" sec="7.3" />). However, when Go's `encoding/json` reads into a struct field, it matches names without distinguishing case. So if you read a header such as `{"typ":"JWT","TYP":"at+jwt"}` naively, the value of `TYP` may end up being treated as `typ`. The learning implementation provides a small decoder that matches member names exactly.
+</Aside>
+
+<GoCode file="learn/jose/exact.go" region="decode-exact" />
+
+<GoCode file="learn/jose/decode_test.go" region="header-exact" />
+
+### 2. Check the algorithm against an allowlist
+
+You pick the algorithm used for verification **from an allowlist that the verifier decided in advance**. The last paragraph of <Spec id="rfc7515" sec="5.2" /> says that which algorithms may be used is up to the application, and that even if signature verification succeeds, the JWS SHOULD be treated as invalid if the algorithm is not acceptable. <Spec id="rfc8725" sec="3.1" /> goes further. Libraries MUST let the caller specify the allowed algorithms, and MUST NOT use any others.
+
+<GoCode file="learn/jose/jws.go" region="verify" />
+
+Put **only the algorithms the issuer actually uses** in the allowlist. "Everything, just in case" is the entry point for the algorithm confusion attack described later.
+
+### 3. Select the key
+
+You select the key **from a JWK Set fetched from a configured location (the issuer's `jwks_uri`)**. The header's `kid` is only a hint about "which key signed this" (<Spec id="rfc7515" sec="4.1.4" />).
+
+- Checking `iss` means nothing unless the key used for the signature **belongs to that issuer**. <Spec id="rfc8725" sec="3.8" /> says you MUST verify that the key used for the signature belongs to the issuer in `iss`. OpenID Connect and <Spec id="rfc8414" /> create this binding by fetching keys from the `jwks_uri` in the issuer's metadata.
+- It is not enough for `kid` to match. You also check that the key's use (`use` is `sig`), the key's `alg`, and the key type (an RSA key, or a P-256 EC key) fit the algorithm. <Spec id="rfc8725" sec="3.1" /> says **a key MUST be used with only one algorithm**, and that this MUST be checked at the time of the cryptographic operation. A JWK's `alg` is optional (<Spec id="rfc7517" sec="4.4" />), so an RSA key with no `alg` could be used for both `RS256` and `PS256`. In the learning implementation, when the allowlist contains both `RS256` and `PS256`, an RSA key with no `alg` is not used, because "it cannot be decided which one the key is for".
+
+<GoCode file="learn/jose/jwk.go" region="lookup" />
+
+<GoCode file="learn/jose/jws.go" region="verify-with-set" />
+
+### 4. Verify the signature
+
+With the selected key and algorithm, you verify the signature over `header.payload` (the string as it is encoded) (<Spec id="rfc7515" sec="5.2" /> step 8). The handling of each algorithm was covered in [JWT, JWS, and JWK basics](../jwt-jws/#signature-algorithms-jwa).
+
+### 5–6. Check typ and the claims
+
+Only after you know the signature is correct do you interpret the payload as JSON and check the claims. What the verifier accepts is decided in advance as settings like these.
+
+<GoCode file="learn/jose/jwt.go" region="validate-options" />
+
+<GoCode file="learn/jose/jwt.go" region="parse-jwt" />
+
+<GoCode file="learn/jose/jwt.go" region="validate" />
+
+The basis for each check is as follows.
+
+- **`typ`**: When the same issuer issues several kinds of JWTs, such as ID tokens and access tokens, the validation rules for each kind MUST be mutually exclusive (<Spec id="rfc8725" sec="3.12" />). As a means to that end, explicit typing with `typ` is RECOMMENDED for new kinds of JWTs (<Spec id="rfc8725" sec="3.11" />). The comparison is case-insensitive, as for a media type, and is normalized to the form with `application/` omitted (<Spec id="rfc7515" sec="4.1.9" />).
+- **`iss`**: Compare with the expected issuer by **exact match**. Do not use prefix matching, and do not ignore a trailing slash.
+- **`aud`**: If the same issuer issues JWTs for several recipients, a recipient MUST check `aud` and MUST reject the token if `aud` is missing or does not include it (<Spec id="rfc8725" sec="3.9" />). This is the countermeasure against the **substitution attack**, where a token meant for another service is reused (<Spec id="rfc8725" sec="2.7" />).
+- **`exp` and `nbf`**: You MUST reject the token if the current time is at or after `exp`, and MUST reject it if the current time is before `nbf` (<Spec id="rfc7519" sec="4.1.4" />, <Spec id="rfc7519" sec="4.1.5" />). The leeway for clock skew is "normally no more than a few minutes".
+- **A token without `exp`**: RFC 7519 itself does not make `exp` mandatory, but it is a required claim in ID tokens and JWT access tokens. This site recommends a setup that **does not accept tokens that have no expiration**. In some libraries, the default behavior is "if there is no `exp`, skip the expiration check" (jwx, introduced in the [API guide](../../../guides/client/api-token-validation/), is one of them).
+
+### 7. Required claims for the use case
+
+Everything up to here is common to JWTs in general. In practice, the specification for each use defines additional checks, such as <Spec id="oidc-core" sec="3.1.3.7" anchor="IDTokenValidation" /> for ID tokens and <Spec id="rfc9068" sec="4" /> for JWT access tokens.
+
+- ID tokens: [ID token validation](../../oidc/id-token/)
+- JWT access tokens: [JWT access tokens (RFC 9068)](../jwt-access-token/)
+
+## Attacks and countermeasures
+
+From here, we look at what happens when a verifier skips a step, attack by attack. The tests in the learning implementation confirm that each one is rejected.
+
+### Attack 1: Setting alg to none
+
+The attacker rewrites the payload however they like, sets the header to `{"alg":"none"}`, and leaves the signature empty. A library that does what `alg` says treats it as "unsigned" and reports a successful verification (<Spec id="rfc8725" sec="2.1" />).
+
+`none` is the "do not sign" algorithm. <Spec id="rfc7518" sec="3.6" /> says implementations MUST NOT accept unsigned JWSs **by default**, and that applications MUST NOT signal acceptance of them at a global level either. The learning implementation rejects the token even if `none` is in the allowlist.
+
+<GoCode file="learn/jose/jose_test.go" region="attack-none" />
+
+### Attack 2: Changing the case to slip past a denylist
+
+Against an implementation that uses a **denylist** such as "reject only `none`", an attacker sends `noNE` or `NONE`. If the implementation interprets `alg` without distinguishing case, the value slips past the denylist and is then treated as "unsigned". This attack was added in the revised JWT BCP (in progress, <Spec id="rfc8725bis" /> §2.11).
+
+The countermeasure is to treat `alg` as a **case-sensitive string** (<Spec id="rfc7515" sec="4.1.1" />) and to decide with an **allowlist**, not a denylist.
+
+The same test also checks another new attack. JWS has a JSON Serialization as well as the Compact Serialization. If a library verifies a signature in the JSON form and the application splits on periods and reads the claims, what was verified and what was read will differ (**JWT format confusion**, <Spec id="rfc8725bis" /> §2.13). A JWT is Compact Serialization only (<Spec id="rfc7519" sec="1" />), so reject any other form.
+
+<GoCode file="learn/jose/attacks_test.go" region="attack-format" />
+
+### Attack 3: Algorithm confusion (RS256 → HS256)
+
+When the issuer signs with RS256 (an RSA public-key scheme), what the verifier holds is the RSA **public key**. Anyone can get a public key.
+
+The attacker uses the bytes of that public key as an **HMAC shared secret**, sets `alg` to `HS256`, and "signs" a forged token. If the verifier reasons "`alg` is HS256, so I will compute an HMAC with the key I have", the same public key yields the same HMAC, and the forged token passes (<Spec id="rfc8725" sec="2.1" />).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Attacker
+    participant V as Vulnerable verifier
+
+    A->>A: Obtain the public key (PEM)
+    A->>A: "Sign" a token with alg=HS256, sub=admin,<br/>using the public key as the HMAC secret
+    A->>V: Forged token
+    Note over V: alg is HS256, so it computes an HMAC<br/>with the key it has (the RSA public key)
+    V-->>A: Verification succeeds (treated as admin)
+```
+
+The defense has two layers. First, if `HS256` is not in the allowlist, verification never proceeds. Even if `HS256` is allowed by a configuration mistake, an RSA key is used only for RS256 / PS256 (one key, one algorithm, <Spec id="rfc8725" sec="3.1" />), so no usable key is found.
+
+<GoCode file="learn/jose/attacks_test.go" region="attack-confusion-hmac" />
+
+### Attack 4: Crafting the kid
+
+The value of `kid` can be written freely by an attacker. In an implementation that builds SQL or opens a file with `kid`, a value such as `' OR '1'='1` or `../../dev/null` causes injection or path traversal (<Spec id="rfc8725" sec="2.9" />). <Spec id="rfc8725" sec="3.10" /> says applications should validate and sanitize the value so that looking up a key by `kid` does not become an injection vulnerability.
+
+This site recommends that you **only compare `kid` as a string against the `kid` values in your own JWK Set**.
+
+<GoCode file="learn/jose/attacks_test.go" region="attack-kid" />
+
+### Attack 5: Specifying the key with the jku, x5u, or jwk header
+
+A header can also carry the location to fetch the verification key from (`jku`, `x5u`) or the key itself (`jwk`) (<Spec id="rfc7515" sec="4.1.2" />, <Spec id="rfc7515" sec="4.1.3" />, <Spec id="rfc7515" sec="4.1.5" />). But an attacker can **sign with their own private key and write the location of their own public key in `jku`**. If the verifier follows it, any token verifies successfully.
+
+Also, sending a request to the URL in `jku` or `x5u` is an entry point for **SSRF**, where the verifier is forced to make requests to the internal network. <Spec id="rfc8725" sec="3.10" /> says you SHOULD protect against these attacks, and gives matching against a list of allowed URLs as an example.
+
+This site recommends that **API and RP verification not use these headers at all**. Pin the key location to the `jwks_uri` obtained from the issuer's metadata. The learning implementation rejects tokens that have these headers.
+
+<GoCode file="learn/jose/jose_test.go" region="attack-jku" />
+
+<Aside type="note" title="Many implementations stop short of rejecting">
+Rejecting a token just because `jku` or similar is present is a strict choice made by the learning implementation. Many libraries **ignore** these headers and verify only with the configured keys. Either way, the essence is that you "do not verify with a key the header points to".
+</Aside>
+
+### Attack 6: Bringing in a different kind of JWT (cross-JWT confusion)
+
+It is common for the same issuer to issue ID tokens and access tokens with the same key. Both are similar-looking JWTs that carry `iss`, `sub`, `aud`, and `exp`. If a verifier checks only the signature, `iss`, and `exp`, a mix-up occurs, such as **accepting an ID token as an access token** (<Spec id="rfc8725" sec="2.8" />). <Spec id="rfc8725" sec="2.8" /> says that where such a mix-up is possible, you MUST take countermeasures.
+
+The countermeasures are explicit typing with `typ` (<Spec id="rfc8725" sec="3.11" />) and validation rules that are mutually exclusive for each kind (<Spec id="rfc8725" sec="3.12" />). Using a different `aud` for each recipient also helps. A concrete example is covered in [JWT access tokens (RFC 9068)](../jwt-access-token/).
+
+<Aside type="caution" title="typ alone may not distinguish existing JWTs">
+As <Spec id="rfc8725" sec="3.11" /> itself notes, many existing kinds of JWTs do not use `typ` for validation. For example, OpenID Connect Core does not define a `typ` for ID tokens. So you cannot "check `typ` when validating an ID token". Instead, **the new kind (such as an access token) checks `typ` and rejects the ID token**.
+</Aside>
+
+### Invalid elliptic curve points
+
+<Spec id="rfc8725" sec="2.5" /> lists an attack that uses a point that is not on the elliptic curve to probe the recipient's private key. This is mainly a problem for JWE key agreement (`ECDH-ES`). In signature verification, the verifier does not use a private key. Even so, it is good practice to check that a point is on the curve when you load a public key (<Spec id="rfc8725" sec="3.4" />). The learning implementation checks this when it loads a JWK ([JWK and JWK Set](../jwt-jws/#jwk-and-jwk-set)).
+
+## Keeping up with key rotation
+
+Issuers replace their signing keys periodically (**rotation**). OpenID Connect Core gives the following procedure (<Spec id="oidc-core" sec="10.1.1" anchor="RotateSigKeys" />).
+
+1. The issuer **adds** the new key to the JWK Set at `jwks_uri`.
+2. The issuer starts signing with the new key whenever it likes, and announces it with the header's `kid`.
+3. When a verifier **sees an unknown `kid`, it refetches the keys from `jwks_uri`**.
+4. The issuer SHOULD keep the retired key in the JWK Set for a while.
+
+There are two common failures on the verifier's side.
+
+- **Fetching the JWK Set only once.** The moment the keys are replaced, verification of every token fails.
+- **Refetching on every unknown `kid`.** If an attacker sends a large number of tokens with random `kid` values, each one triggers a request to the issuer's `jwks_uri`. This not only slows down your own API, it also makes you a stepping stone for attacking the issuer.
+
+The learning implementation's `KeySetCache` caches the JWK Set and refetches only when an unknown `kid` arrives. It limits fetch attempts to one per fixed interval, and if a fetch fails, it keeps using the previous JWK Set.
+
+<GoCode file="learn/jose/keycache.go" region="key-cache" />
+
+The tests confirm that it follows a key addition, and that sending 100 random `kid` values does not increase the number of fetches.
+
+<GoCode file="learn/jose/keycache_test.go" region="key-rotation-test" />
+
+<Aside type="note" title="Periodic refetching is also needed">
+If you "refetch only on an unknown `kid`", you keep trusting a key that the issuer has **removed** from the JWK Set (a leaked key, for example) forever. Give the cache a lifetime and refetch periodically. `MaxAge` in `KeySetCache` serves this purpose.
+</Aside>
+
+## Revisions in progress: RFC 8725bis and deprecating none / RSA1_5
+
+As of December 2026, two Internet-Drafts related to the safe use of JWTs have been approved by the IESG and are waiting for the RFC Editor (the RFC Editor queue). **Neither is an RFC yet, and their contents may change.**
+
+- **<Spec id="rfc8725bis" />** (draft-ietf-oauth-rfc8725bis-10, **in progress**): a revision that is planned to obsolete RFC 8725 and update RFC 7519. It adds attacks found since RFC 8725: attacks on implementations that read `alg` without distinguishing case (§2.11), JWT format confusion (§2.13), attacks that set the PBES2 iteration count extremely high (§2.10), and JWE decompression bombs (§2.12). It also strengthens the RFC 8725 SHOULD NOT to a MUST NOT: libraries MUST NOT accept a `none` JWT unless the caller explicitly says so (§3.2). It also adds a rule that, because a JWT consists only of ASCII letters, digits, `-`, `_`, and `.`, anything containing other characters (in particular `{` or `"`) MUST be rejected (§3.14).
+- **<Spec id="jose-deprecate-none-rsa15" />** (draft-ietf-jose-deprecate-none-rsa15-08, **in progress**): deprecates `none` for JWS and `RSA1_5` for JWE, and makes it no longer mandatory for JWT implementations to implement `none`, which RFC 7519 §8 had required. RSA signatures such as RS256 are not changed.
+
+The `attack-format` test in the learning implementation anticipates two of the attacks that the revision adds.
+
+## Checklist
+
+- [ ] The accepted algorithms are decided by an allowlist (it does not include `none`, or `HS256` and the like for an issuer that uses a public-key scheme)
+- [ ] Keys are fetched from the configured `jwks_uri` (the issuer's metadata), and the `jku`, `x5u`, and `jwk` headers are not followed
+- [ ] You check that the key's `use`, `alg`, and type match the token's `alg`
+- [ ] `kid` is not used to build SQL or file paths
+- [ ] You check the kind of JWT with `typ` (for new kinds of JWTs)
+- [ ] You check `iss` by exact match, and that `aud` includes you
+- [ ] Tokens without `exp` are rejected, and the clock-skew leeway is within a few minutes
+- [ ] The JWK Set is cached, and refetching on an unknown `kid` has a rate limit
+- [ ] Forms other than Compact Serialization are not accepted
+
+## Summary
+
+- The verifier decides how to verify first. The token's header (`alg`, `kid`, `jku`) is something to check against that decision, not something to follow.
+- Fetch keys from the issuer's `jwks_uri`, and use each key with only one algorithm. This prevents algorithm confusion and key substitution.
+- Even if the signature is correct, if you do not check `typ`, `iss`, `aud`, and `exp`, you will accept tokens for a different use, a different recipient, or an expired token.
+- Keep up with key rotation with a cache, refetching on an unknown `kid`, a rate limit on refetching, and periodic refreshes.
+
+## What to read next
+
+- [JWT access tokens (RFC 9068)](../jwt-access-token/): the validation steps when an API receives JWTs as access tokens
+- [Validating JWT access tokens in a Go API](../../../guides/client/api-token-validation/): an implementation with a library (jwx)
+- [ID token validation](../../oidc/id-token/): the validation steps for OpenID Connect ID tokens
+- The whole learning implementation: [`learn/jose`](https://github.com/kyosu-1/authx/tree/main/learn/jose)
