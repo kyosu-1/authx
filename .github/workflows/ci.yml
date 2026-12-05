@@ -20,6 +20,13 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - run: go test -race ./...
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Go コメントの日英併記を検査
+        run: node scripts/check-bilingual.mjs
+      - name: 検査スクリプトのテスト
+        run: node --test scripts/*.test.mjs
 
   site:
     runs-on: ubuntu-latest
