@@ -1,0 +1,81 @@
+---
+title: Reference implementation structure
+description: The list of Go learning implementations and practical examples in the repository, how to run them, and how they map to the articles
+sidebar:
+  order: 1
+---
+
+import { Aside, FileTree } from '@astrojs/starlight/components';
+
+All of the Go code in the articles is embedded from the real source in the [GitHub repository](https://github.com/kyosu-1/authx). The repository has two kinds of code.
+
+| Kind | Location | Purpose |
+|---|---|---|
+| **Learning implementations** | `learn/` | The steps in a spec turned directly into code. They use only the standard library and keep spec section numbers in the comments. Where a spec gives an example, it is used as a test vector |
+| **Practical examples** | `practice/` | The correct way to use maintained libraries. They focus on what the library does not do for you (the app's responsibility) |
+
+<Aside type="caution" title="Do not use the learning implementations in production">
+The code in `learn/` is for understanding the specs. In production, use maintained libraries, as in `practice/`.
+</Aside>
+
+## Structure
+
+<FileTree>
+- learn/
+  - oauth/ OAuth 2.0 client (authorization code + PKCE, refresh, revocation, private_key_jwt) and PKCE verification on the authorization server side
+  - jose/ JWS, JWK, and JWT validation, RFC 9068 JWT access token validation, and a JWK Set cache
+  - oidc/ ID token validation, nonce, and Discovery
+    - fakeop/ A minimal OpenID Provider for tests
+  - webauthn/ CBOR and COSE parsing, and registration and authentication validation (WebAuthn Level 3 §7.1 and §7.2)
+    - webauthntest/ A software authenticator for tests
+- practice/
+  - oauth/
+    - webapp/ Authorization code flow + PKCE with golang.org/x/oauth2
+    - clientcredentials/ Calling an API with client credentials
+  - oidc/
+    - login/ OpenID Connect login with go-oidc
+  - api/
+    - jwtmiddleware/ An API middleware that validates JWT access tokens with jwx
+  - webauthn/
+    - passkey/ Passkey registration and login with go-webauthn (with plain JavaScript)
+</FileTree>
+
+## Spec test vectors
+
+The learning implementations are checked against examples published in the specs.
+
+| Package | Test vectors used |
+|---|---|
+| `learn/oauth` | RFC 7636 Appendix B (PKCE `code_verifier` and `code_challenge`) |
+| `learn/jose` | RFC 7515 Appendix A.2 (RS256) and A.3 (ES256), RFC 8037 Appendix A.4 (EdDSA) |
+| `learn/webauthn` | The official test vectors in WebAuthn Level 3 §16 (none and packed; ES256 / ES384 / ES512 / RS256 / Ed25519, etc.) |
+
+Besides the normal cases, the tests also cover **attack scenarios**. These include authorization code injection, `alg: none`, algorithm confusion, using an ID token as an access token, a WebAuthn response from a different origin, and a signature counter rollback.
+
+## How to run
+
+Go 1.26 or later is required.
+
+```sh
+git clone https://github.com/kyosu-1/authx.git
+cd authx
+go test ./...
+```
+
+The tests do not connect to any external network. The authorization servers and OpenID Providers are fakes built with `httptest`.
+
+## Mapping to articles
+
+| Article | Code |
+|---|---|
+| [Authorization code flow + PKCE](../../protocols/oauth/authorization-code-pkce/) | `learn/oauth` |
+| [Add the authorization code flow with PKCE to a Go web app](../../guides/client/oauth-webapp-go/) | `practice/oauth/webapp` |
+| [Call an API with client credentials](../../guides/client/client-credentials-go/) | `practice/oauth/clientcredentials` |
+| [Validating JWTs safely](../../protocols/jose/jwt-validation/) | `learn/jose` |
+| [Validate access tokens in an API](../../guides/client/api-token-validation/) | `practice/api/jwtmiddleware` |
+| [ID token validation](../../protocols/oidc/id-token/) | `learn/oidc` |
+| [Implement OpenID Connect login in Go](../../guides/client/oidc-login-go/) | `practice/oidc/login` |
+| [Registration ceremony](../../protocols/webauthn/registration/) and [authentication ceremony](../../protocols/webauthn/authentication/) | `learn/webauthn` |
+| [Adopt passkeys in Go](../../guides/client/passkey-go/) | `practice/webauthn/passkey` |
+
+Article titles may change. See the sidebar for the latest list.

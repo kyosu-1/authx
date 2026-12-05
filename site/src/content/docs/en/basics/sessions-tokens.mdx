@@ -1,0 +1,112 @@
+---
+title: Sessions and tokens
+description: Compares server-side sessions and self-contained tokens as ways to keep a user logged in, and covers secure cookie settings and the key points of session management
+sidebar:
+  order: 2
+specs: [nist-800-63b, rfc6265, rfc6265bis, rfc10017, rfc7519]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+
+HTTP does not remember how one request relates to the next. After a user logs in once, something has to be carried along so that later requests can be recognized as "the person who just logged in". This "logged-in state" is called a **session**.
+
+NIST SP 800-63B-4 describes a session as a mechanism that lets a user keep using a service after authentication, without authenticating again each time (<Spec id="nist-800-63b" anchor="sessmgmt">NIST SP 800-63B-4 §5</Spec>). It also says this is preferable to asking for a password or similar input every time. Repeated prompts are inconvenient, and users tend to resort to workarounds such as saving their passwords.
+
+## Two approaches
+
+There are two main ways to keep the logged-in state.
+
+```mermaid
+flowchart TB
+    subgraph S[Server-side session]
+        direction LR
+        B1[Browser<br/>Cookie: sid=random value] -->|sid| A1[App]
+        A1 -->|Look up by sid| D1[(Session store<br/>sid → user X, expiry, ...)]
+    end
+    subgraph T[Self-contained token]
+        direction LR
+        B2[Client<br/>JWT: user X, expiry, signature] -->|JWT| A2[App]
+        A2 -->|Verify signature and expiry| A2
+    end
+```
+
+| | Server-side session | Self-contained token (JWT, etc.) |
+|---|---|---|
+| What the client holds | Only an unguessable random ID | Signed data that includes user information and an expiry |
+| Where the state lives | On the server (database, Redis, etc.) | In the token itself |
+| Immediate invalidation (logout, account suspension) | Deleting the session invalidates it at once | Valid until it expires. Immediate invalidation needs extra mechanisms such as a revocation list |
+| Server load | Looks up the store on every request | Only a signature check |
+| Impact of a leak | Can be invalidated on the server | Can be abused until it expires |
+| Good fit | Login for browser-based web apps | Service-to-service API calls, short-lived access tokens |
+
+**For the logged-in state of a browser-based web app, this site recommends server-side sessions.** They let logout and account suspension take effect reliably, and the only thing handed to the browser is an ID that carries no meaning. JWTs work well where the token is "short-lived and validated by a different server", such as an OAuth access token ([JWT, JWS, and JWK basics](../../protocols/jose/jwt-jws/)).
+
+<Aside type="caution" title="JWTs are not encrypted">
+A signed JWT (JWS) lets you detect tampering, but its contents are only base64url-encoded, so **anyone can read them** (<Spec id="rfc7519" sec="1" />). Do not put personal information or secrets in the claims.
+</Aside>
+
+## Session ID requirements
+
+NIST SP 800-63B-4 sets the following requirements on the secret that binds a session (such as a session ID) and on how the session is handled (<Spec id="nist-800-63b" anchor="bindings">NIST SP 800-63B-4 §5.1</Spec>). The main ones are:
+
+- Generate it right after authentication, using an **approved random bit generator**, with a length of **at least 64 bits**.
+- Erase or invalidate it on logout.
+- Do not accept it after a set time has passed.
+- It SHOULD NOT be stored in an insecure place such as the browser's HTML5 Local Storage, because XSS can read it.
+- After authentication, the session SHALL NOT fall back from HTTPS to HTTP.
+- To protect against CSRF, POST and PUT requests SHALL include an identifier bound to the session, and the RP SHALL verify it.
+
+Two more points matter in practice.
+
+- **Issue a new session ID at the moment of login.** If you keep using the ID that was in use before login, a "session fixation attack" works: the attacker plants an ID beforehand and gets the victim to log in with it. Following NIST's requirement to generate the session ID in response to an authentication event prevents this attack.
+- **Do not put the session ID in logs or URLs.**
+
+## Cookie settings
+
+A browser carries the session ID in a cookie. NIST SP 800-63B-4 sets the following for cookies used to maintain a session (<Spec id="nist-800-63b" anchor="sesscookies">NIST SP 800-63B-4, "Browser Cookies"</Spec>).
+
+| Requirement | Strength | Matching setting |
+|---|---|---|
+| Send only over HTTPS | SHALL | `Secure` |
+| Keep the hostnames and paths that can access it as limited as practical | SHALL | Do not set `Domain`; narrow `Path` |
+| Make it unreadable from JavaScript | SHOULD | `HttpOnly` |
+| Expire it when (or shortly after) the session's lifetime ends | SHOULD | `Max-Age` / `Expires`. However, the cookie's expiry SHALL NOT be relied on to enforce the session timeout |
+| Use the `__Host-` prefix and set `Path=/` | SHOULD | `__Host-` prefix |
+| Set `SameSite=Lax` or `SameSite=Strict` | SHOULD | `SameSite` |
+| Contain only an opaque string (such as a session ID), and no cleartext personal information | SHOULD (opaque string only) / SHALL NOT (personal information) | — |
+
+Example:
+
+```http
+Set-Cookie: __Host-sid=Yx3...(unguessable random value); Path=/; Secure; HttpOnly; SameSite=Lax
+```
+
+- The `__Host-` prefix is defined in the cookie spec under revision (<Spec id="rfc6265bis" />). A browser rejects a cookie with this prefix unless it has `Secure`, has no `Domain`, and has `Path=/`. This prevents attacks that overwrite the cookie from a subdomain. Major browsers already implement it.
+- With `SameSite=Strict`, the cookie is not sent when the user arrives through a link from another site, so the user looks logged out. `Lax` is usually enough. Note, however, that in flows that return through a cross-site **POST**, such as an OAuth / OpenID Connect callback (`response_mode=form_post`, for example), the cookie is not sent even with `Lax`.
+
+## Timeouts and re-authentication
+
+NIST SP 800-63B-4 asks you to use two kinds of timeout (<Spec id="nist-800-63b" anchor="sessionreauthn">NIST SP 800-63B-4 §5.2</Spec>).
+
+- **Overall timeout**: end the session once a set time has passed since authentication (or re-authentication), even if the user is active.
+- **Inactivity timeout**: end the session if there has been no activity for a set time.
+
+When either one expires, the session SHALL be terminated. The specific durations are set for each authentication assurance level (AAL) (see the section for each AAL in <Spec id="nist-800-63b">NIST SP 800-63B-4</Spec>).
+
+## OAuth tokens and the login session are separate
+
+The access tokens and refresh tokens you get through OAuth are **credentials for calling APIs**. Their lifetimes are separate from the app's login session. NIST SP 800-63B-4 also warns that access tokens and refresh tokens can remain valid long after the user has left the app. It says that the RP SHALL NOT treat the presence of an access token, without other signals, as evidence that the user is present (<Spec id="nist-800-63b" anchor="access-tokens">NIST SP 800-63B-4, "Access Tokens"</Spec>).
+
+- In a browser-based web app, the basic approach is to keep the tokens on the server and give the browser only the app's session cookie ([Add the authorization code flow with PKCE to a Go web app](../../guides/client/oauth-webapp-go/)).
+- <Spec id="rfc10017" /> covers in detail where to keep tokens in an app that runs in the browser, such as an SPA. Options include the **BFF** (Backend for Frontend) pattern, which keeps tokens on the server ([Client types](../../protocols/oauth/client-types/)).
+
+## Summary
+
+- For the logged-in state of a browser app, the basic approach is a server-side session plus a cookie.
+- The session ID is a random value of at least 64 bits, and is issued anew at login.
+- Cookies use `__Host-`, `Secure`, `HttpOnly`, and `SameSite=Lax`.
+- Set both an overall timeout and an inactivity timeout.
+- Treat OAuth tokens and the login session as separate things.

@@ -1,0 +1,27 @@
+---
+title: About the building-side guides
+description: Guides for people who design authorization servers and IdPs (added over time)
+sidebar:
+  order: 1
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+This section covers the design decisions for **building and operating** an authorization server or an IdP (OpenID Provider). It is currently in preparation.
+
+Planned topics:
+
+- Designing the authorization endpoint and token endpoint (redirect URI matching, managing authorization codes, enforcing PKCE)
+- Client registration, and choosing a client authentication method
+- Managing and rotating signing keys, and publishing a JWKS
+- Access token format (JWT or reference token) and revocation
+- Refresh token rotation and reuse detection
+- Login sessions, SSO, and logout
+- Offering login with passkeys
+
+Until then, the protocol explanations, which can be read from both sides, are a useful reference.
+
+<CardGrid>
+	<LinkCard title="Authorization code flow + PKCE" href="../../protocols/oauth/authorization-code-pkce/" description="Includes what the authorization server needs to verify (matching the PKCE values, single use of the code)" />
+	<LinkCard title="Security BCP (RFC 9700) and OAuth 2.1" href="../../protocols/oauth/security-bcp/" description="A list of the requirements placed on authorization servers" />
+</CardGrid>

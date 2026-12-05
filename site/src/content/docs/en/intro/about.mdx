@@ -1,0 +1,53 @@
+---
+title: About this site
+description: The purpose of authx, how to read it, and how the articles are kept accurate
+sidebar:
+  order: 1
+---
+
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+
+authx explains the **design and protocols** of authentication and authorization. It centers on OAuth 2.0, OpenID Connect, JWT, and WebAuthn and passkeys, and pairs spec references with working code.
+
+## Who this is for
+
+| Reader | Example | Where to read |
+|---|---|---|
+| **Using side** (app developers) | Adding "Sign in with Google" to your app, validating access tokens in an API, adopting passkeys | Using-side guides, then protocol explanations |
+| **Building side** (designers of authorization servers and IdPs) | Designing and operating your own authentication platform | Protocol explanations, then building-side guides (added over time) |
+
+You do not need to have read the specs. Spec terms are explained where they first appear.
+
+## Site structure
+
+- **Basics**: the underlying ideas, such as authentication versus authorization, and sessions and tokens
+- **Protocol explanations**: what each spec defines and what it protects against. App developers and server builders both rely on these
+- **Using-side guides**: what to implement and in what order, with Go code examples
+- **Building-side guides**: design decisions for authorization servers and IdPs (added over time)
+- **Reference implementation**: how the Go code in the repository is organized and how to run it
+- **Spec reference**: the list of specs this site refers to
+
+## How we keep it accurate
+
+In authentication and authorization, a small misunderstanding turns directly into a vulnerability. This site follows these rules.
+
+1. **Normative explanations point to the relevant spec section.** Links such as <Spec id="rfc6749" sec="4.1.2" /> in the text jump straight to that section. The top of each page lists the specs it is based on and the date the content was last checked against them.
+2. **We keep the strength of each spec requirement.** The spec keywords MUST, SHOULD, and MAY are kept as such. When something is the author's opinion rather than a spec requirement, we say so, for example "This site recommends ...".
+3. **The code is real and tested.** The Go code in the articles is embedded directly from the source in the repository. Where a spec gives an example, we use it in the tests. For instance, the PKCE implementation is checked against the values in RFC 7636 Appendix B, and JWS validation against the values in RFC 7515 Appendix A.
+4. **Specs still in progress are labeled as such.** The content of a spec in progress may change.
+
+<Aside type="caution" title="Do not use the learning implementations in production">
+The code under `learn/` in the repository is for **learning**. It shows how the steps in a spec map to code. Its coverage and robustness are not meant for production. In a real application, use a maintained library, as in the examples under `practice/`.
+</Aside>
+
+## If you find a mistake
+
+Please report errors or unclear passages in a [GitHub Issue](https://github.com/kyosu-1/authx/issues). You can also propose a fix directly with "Edit page" at the bottom of each page.
+
+## Start reading
+
+<CardGrid>
+	<LinkCard title="Roles and terminology" href="../terms/" description="The terms to know first" />
+	<LinkCard title="Authentication and authorization" href="../../basics/authn-authz/" description="How the two differ, and what happens when you confuse them" />
+</CardGrid>

@@ -1,0 +1,42 @@
+---
+title: authx
+description: A site that explains authentication and authorization design and protocols, with spec references and working code
+template: splash
+hero:
+  tagline: Authentication and authorization design and protocols,<br/>with spec references and working code.
+  actions:
+    - text: Get started
+      link: intro/about/
+      icon: right-arrow
+    - text: Read the authorization code flow with PKCE
+      link: protocols/oauth/authorization-code-pkce/
+      variant: minimal
+---
+
+import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+
+## How this site works
+
+<CardGrid>
+	<Card title="Grounded in the specs" icon="document">
+		Normative explanations link to the relevant section of the RFC, OpenID, or W3C spec. Each page also shows the date it was last checked against the specs.
+	</Card>
+	<Card title="Verified with working code" icon="seti:go">
+		The Go code in the articles is embedded directly from source in the repository, and its tests pass. Values taken from the specs are used as test vectors.
+	</Card>
+	<Card title="Written for app developers first" icon="laptop">
+		Each topic starts with what app developers need to implement and in what order. You can then go down into the spec details.
+	</Card>
+	<Card title="Extending to server builders" icon="setting">
+		Guides for people who design authorization servers and IdPs will be added, built on the same protocol explanations.
+	</Card>
+</CardGrid>
+
+## Start reading
+
+<CardGrid>
+	<LinkCard title="OAuth 2.0 overview" href="protocols/oauth/overview/" description="Roles, grants, tokens, and where the specs stand as of 2026" />
+	<LinkCard title="OpenID Connect overview" href="protocols/oidc/overview/" description='How "login" is layered on top of OAuth 2.0' />
+	<LinkCard title="WebAuthn, passkeys, and FIDO2" href="protocols/webauthn/overview/" description="Authenticating with public keys instead of passwords" />
+	<LinkCard title="JWT, JWS, and JWK" href="protocols/jose/jwt-jws/" description="The token format, and how to validate it safely" />
+</CardGrid>

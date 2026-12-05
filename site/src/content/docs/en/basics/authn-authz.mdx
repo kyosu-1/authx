@@ -1,0 +1,82 @@
+---
+title: Authentication and authorization
+description: How authentication (who you are) differs from authorization (what you may do), and what goes wrong when you confuse them
+sidebar:
+  order: 1
+specs: [oidc-core, rfc6749, rfc9110, rfc6750]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+
+**Authentication** (AuthN for short) checks who the other party is. **Authorization** (AuthZ for short) decides what that party may do.
+
+The two are often discussed together, but they are separate problems. Confusing them creates holes in your design.
+
+## Definitions
+
+| | Authentication (AuthN) | Authorization (AuthZ) |
+|---|---|---|
+| Question | Who are you? | May you do this? |
+| Input | Credentials such as a password, a passkey, or a one-time code | An authenticated subject, an operation, the target resource, and a policy |
+| Output | A verified subject (such as a user ID) | Allow / deny |
+| Typical mechanisms | Passwords, WebAuthn and passkeys, OpenID Connect | Access control by roles or scopes, OAuth 2.0 access tokens |
+
+OpenID Connect Core defines authentication as a process used to achieve sufficient confidence in the binding between an entity and the presented identity (<Spec id="oidc-core" sec="1.2" anchor="Terminology" />). Authentication is a matter of degree of confidence, not a 100% guarantee. How much confidence you need depends on how important the protected thing is.
+
+## Where they sit in a web app
+
+```mermaid
+flowchart LR
+    R[Request] --> A{Authentication<br/>Who is it from?}
+    A -- Unknown or invalid --> E401[401 Unauthorized]
+    A -- User X --> Z{Authorization<br/>May X do this?}
+    Z -- No --> E403[403 Forbidden<br/>or 404]
+    Z -- Yes --> OK[Run the operation]
+```
+
+HTTP status codes also match these two stages.
+
+- **401 Unauthorized**: there are no valid authentication credentials (<Spec id="rfc9110" sec="15.5.2" />). Despite the name "Unauthorized", it means "not authenticated". The server MUST send a `WWW-Authenticate` header that says how to authenticate.
+- **403 Forbidden**: the server understood the request but refuses to fulfill it (<Spec id="rfc9110" sec="15.5.4" />). This is the case where the credentials are present but the permissions are not enough. If you want to hide that the resource exists, the server MAY return 404 instead.
+
+For APIs protected with OAuth 2.0, the resource server SHOULD return 401 with `invalid_token` when the token is invalid, and 403 with `insufficient_scope` when the scope is insufficient (<Spec id="rfc6750" sec="3.1" />).
+
+## OAuth 2.0 is for authorization, OpenID Connect is for authentication
+
+**OAuth 2.0 is a mechanism for authorization.** It is a framework in which a user (the Resource Owner) delegates to an app (the Client) the authority to "call the API on my behalf" (<Spec id="rfc6749" sec="1" />). An access token represents the permission "you may call this API within this scope". It does not say who brought the token.
+
+**OpenID Connect adds authentication on top of OAuth 2.0.** It adds the ID token, a signed token that represents the result of authentication, so that an app can safely learn who has just logged in.
+
+<Aside type="danger" title="Do not use an access token as proof of login">
+Some implementations treat "log in with OAuth" as just calling a profile API with an access token to get the user ID. One example is a setup where a smartphone app sends the access token it obtained to the backend, and the backend identifies the user with it. In this case, an attacker can impersonate a victim by sending in **the victim's access token that was issued for a different app** (for example, one collected by an app the attacker runs). An access token has no way to check which app's login it was issued for. For login, use the OpenID Connect ID token and verify that `aud` (the audience) is you.
+</Aside>
+
+## Common confusions and their consequences
+
+### "Once authenticated, you can do anything"
+
+This is an implementation where any logged-in user can read `/api/orders/123`. If it does not check that order 123 **belongs to that user**, changing the ID is enough to see someone else's order. Authorization is not about whether someone is logged in. Each time, it decides whether this subject may perform this operation on this target. This pattern is extremely common among API vulnerabilities. It is also number 1 in the OWASP API Security Top 10 (2023), "Broken Object Level Authorization".
+
+### Treating a scope as the permission itself
+
+An OAuth scope is the upper limit of what the user delegated to the app. Whether the user themselves may perform the operation must be decided separately. Even with a token that has the `orders:write` scope, the app may not rewrite someone else's order.
+
+### Ignoring the strength of authentication
+
+Logging in with only a password and logging in with a passkey give different degrees of confidence. Before important operations such as transferring money or changing settings, you can design the system to require stronger authentication (re-authentication or multi-factor authentication). In OpenID Connect, the app tells the authorization server the strength of authentication it wants with `acr_values` (<Spec id="oidc-core" sec="3.1.2.1" anchor="AuthRequest" />). It can then receive the kind of authentication actually performed in the ID token's `acr` / `amr` (<Spec id="oidc-core" sec="2" anchor="IDToken" />).
+
+## Summary
+
+- Authentication is "who"; authorization is "what you may do".
+- 401 means authentication failed; 403 means authorization failed.
+- OAuth 2.0 is a mechanism for delegating authorization. Use OpenID Connect for login.
+- Do not ask only "is the user logged in?". Decide authorization every time, from the combination of subject, operation, and target.
+
+## Read next
+
+- [Sessions and tokens](../sessions-tokens/)
+- [OAuth 2.0 overview](../../protocols/oauth/overview/)
+- [OpenID Connect overview](../../protocols/oidc/overview/)

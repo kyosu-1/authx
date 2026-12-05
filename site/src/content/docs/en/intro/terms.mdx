@@ -1,0 +1,97 @@
+---
+title: Roles and terminology
+description: The roles and basic terms in OAuth 2.0, OpenID Connect, and WebAuthn, organized according to the spec definitions
+sidebar:
+  order: 2
+specs: [rfc6749, rfc7519, oidc-core, webauthn]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../components/Spec.astro';
+
+Authentication and authorization specs often use different names for the same thing. For example, the server that shows a login screen and issues tokens is called the **Authorization Server** in OAuth 2.0 and the **OpenID Provider (OP)** in OpenID Connect. This page maps the names you will see most often.
+
+## How roles map across specs
+
+| Name used on this site | OAuth 2.0 | OpenID Connect | WebAuthn |
+|---|---|---|---|
+| User | Resource Owner | End-User | User |
+| Browser | User-Agent | User Agent | Client (WebAuthn Client) |
+| App (the relying application) | Client | Relying Party (RP) | Relying Party (RP) |
+| Authorization server / IdP | Authorization Server | OpenID Provider (OP) | — |
+| API | Resource Server | (UserInfo endpoint, etc.) | — |
+| Authenticator | — | — | Authenticator |
+
+The following diagram shows how the roles relate.
+
+```mermaid
+flowchart LR
+    U([User<br/>Resource Owner / End-User])
+    B[Browser<br/>User-Agent / WebAuthn Client]
+    K[Authenticator]
+    C[App<br/>Client / Relying Party]
+    AS[Authorization server / IdP<br/>Authorization Server / OpenID Provider]
+    RS[API<br/>Resource Server]
+
+    U --- B
+    B ---|CTAP, etc.| K
+    B <-->|HTTPS| C
+    B -.->|① Log in and consent via redirect| AS
+    C <-->|② Exchange the code for tokens| AS
+    C -->|③ Call with the access token| RS
+    RS -.->|Token validation<br/>JWKS / Introspection| AS
+```
+
+<Aside type="caution" title='"Client" means different things in different specs'>
+In OAuth 2.0, the **Client** is an app that calls an API on behalf of the user. In WebAuthn, the **Client** (WebAuthn Client) is an intermediary that works behind the Web Authentication API and is usually implemented inside the browser. The same word refers to different things, so be careful.
+</Aside>
+
+## The four roles in OAuth 2.0
+
+<Spec id="rfc6749" sec="1.1" /> defines the following four roles.
+
+| Role | Description |
+|---|---|
+| **Resource Owner** | An entity capable of granting access to a protected resource. When it is a person, it is referred to as the end-user |
+| **Resource Server** | The server hosting the protected resources. It accepts access tokens and responds to requests (the API) |
+| **Client** | An application that makes requests for protected resources on behalf of the Resource Owner and with its authorization |
+| **Authorization Server** | The server that issues access tokens to the Client after authenticating the Resource Owner and obtaining authorization |
+
+The authorization server and the resource server may be the same server or separate servers.
+
+## OpenID Connect terms
+
+These are the most important definitions from <Spec id="oidc-core" sec="1.2" anchor="Terminology" />.
+
+| Term | Definition (summary) |
+|---|---|
+| **OpenID Provider (OP)** | An OAuth 2.0 Authorization Server that can authenticate the End-User and provide claims about the authentication event and the End-User to a Relying Party |
+| **Relying Party (RP)** | An OAuth 2.0 Client that requires End-User authentication and claims from an OpenID Provider |
+| **ID Token** | A JWT that contains claims about an authentication event |
+| **Claim** | A piece of information asserted about an entity |
+| **Issuer Identifier** | A verifiable identifier for an issuer. It is an `https` URL with no query or fragment components |
+| **Authentication** | A process used to achieve sufficient confidence in the binding between the entity and the presented identity |
+
+## WebAuthn terms
+
+These are the most important terms from <Spec id="webauthn" sec="4" anchor="sctn-terminology" />.
+
+| Term | Definition (summary) |
+|---|---|
+| **Relying Party** | The entity whose web application uses the Web Authentication API to register and authenticate users |
+| **Authenticator** | A cryptographic entity, in hardware or software, that can register a user with a Relying Party and later assert possession of the registered public key credential |
+| **RP ID** | A domain string that identifies the Relying Party for registration and authentication. A credential is bound to this RP ID |
+| **Public Key Credential** | A credential based on public key cryptography. The private key stays inside the authenticator, and the Relying Party stores only the public key |
+| **Ceremony** | An extension of the network protocol concept that includes human actions, such as looking at a screen or touching an authenticator. In WebAuthn, registration and authentication are ceremonies |
+
+## Other basic terms
+
+| Term | Meaning |
+|---|---|
+| **Credential** | Data an entity presents to get itself authenticated. Examples are passwords and public key credentials |
+| **Access token** | A credential for accessing protected resources. It represents a specific scope and lifetime (<Spec id="rfc6749" sec="1.4" />) |
+| **Refresh token** | A credential for obtaining a new access token. It is sent only to the authorization server (<Spec id="rfc6749" sec="1.5" />) |
+| **Scope** | The range of access that an access token permits (<Spec id="rfc6749" sec="3.3" />) |
+| **JWT** | Claims represented in JSON, signed or encrypted, and encoded as a URL-safe string (<Spec id="rfc7519" sec="1" />) |
