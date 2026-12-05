@@ -76,7 +76,7 @@ type AssertionResult struct {
 	Record     *CredentialRecord // 手順 24 の更新を反映したレコード。呼び出し側が保存し直す // en: the record with the step 24 updates applied. The caller saves it again
 	Flags      AuthenticatorFlags
 	// CounterRegressed は署名カウンタが増えていなかったこと（クローンの「兆候」であって証明ではない）。
-	// en: CounterRegressed means the signature counter had not increased (a "sign" of a clone, not proof).
+	// en: CounterRegressed means the signature counter had not increased (an indication of a clone, not proof).
 	CounterRegressed bool
 }
 
@@ -199,7 +199,7 @@ func VerifyAssertion(resp AssertionResponse, opts AssertionOptions) (*AssertionR
 	if authData.SignCount != 0 || rec.SignCount != 0 {
 		if authData.SignCount <= rec.SignCount {
 			// クローンの兆候だが証明ではない。失敗させるかどうかは RP が決める
-			// en: A sign of a clone, but not proof. The RP decides whether to fail
+			// en: An indication of a clone, but not proof. The RP decides whether to fail
 			regressed = true
 			if opts.RejectCounterRegression {
 				return nil, ErrCounterRegression
