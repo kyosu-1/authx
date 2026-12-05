@@ -4,7 +4,7 @@ description: github.com/go-webauthn/webauthn を使って、Go の Web アプリ
 sidebar:
   order: 6
 specs: [webauthn]
-verified: 2026-12-04
+verified: 2026-12-06
 audience: client
 ---
 
@@ -228,7 +228,7 @@ go-webauthn は、オプションの組み立てと §7.1・§7.2 の検証手�
 
    - RP は、1 つのアカウントに**複数のクレデンシャルを登録できるようにし、それを促すべき**（SHOULD）です（<Spec id="webauthn" sec="13.4.6" anchor="sctn-credential-loss-key-mobility" />）。例では、ログイン済みで登録を始めると既存のアカウントにパスキーを追加します
    - BE = 0（デバイス固定）のパスキーしかないユーザーには、追加の認証器の登録かアカウント復旧の手段を用意すべき（SHOULD）です（<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" />）。`/me` で各パスキーの BE/BS を返しているのは、この案内に使うためです
-   - BS が 1 → 0 になった（バックアップされなくなった）ら、ほかのクレデンシャルの追加を案内すべき（SHOULD）です（同節）
+   - BS が 1 → 0 になった（バックアップされなくなった）とき、ほかにクレデンシャルがなければ追加を案内すべき（SHOULD）です（同節）
 
    復旧手段（メールでの確認、サポート窓口での本人確認など）は、**パスキーより弱い経路**になりがちです。攻撃者は一番弱い経路を狙うので、復旧の際は通知を送る、一定期間は重要な操作を制限する、といった対策を組み合わせてください。
 

@@ -1,0 +1,362 @@
+---
+title: Registration (Creating a Credential)
+description: Explains the options you pass to navigator.credentials.create(), what is inside the attestationObject and authenticator data an authenticator returns, and all 29 verification steps that WebAuthn Level 3 §7.1 requires of an RP, with the reason for each.
+sidebar:
+  order: 2
+specs: [webauthn, rfc8949, rfc9052, rfc9053, rfc8812, rfc9864]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+**Registration** (the registration ceremony) is the procedure in which the user's authenticator creates a new key pair and the RP (the site) binds its public key to an account. The public key received here is the only basis for verifying signatures at later logins. If registration verification is sloppy, an attacker's key can be registered to a victim's account, or a victim's key can be registered to an attacker's account.
+
+WebAuthn Level 3 defines the verification an RP MUST perform as 29 steps in §7.1 (<Spec id="webauthn" sec="7.1" anchor="sctn-registering-a-new-credential" />). This article reads through everything in order, from building the options to all the verification steps.
+
+<Aside type="tip" title="What you will learn">
+- What each option passed to `navigator.credentials.create()` means, and the recommended values
+- What is inside the `clientDataJSON` and `attestationObject` that the authenticator returns (the byte layout of authenticator data, and the COSE-format public key)
+- What each of the 29 verification steps in §7.1 protects against
+- Whether you need attestation (proof of the authenticator model)
+</Aside>
+
+[How WebAuthn, Passkeys, and FIDO2 Relate](../overview/) explains the big picture of WebAuthn.
+
+## The overall flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Browser
+    participant A as Authenticator
+    participant S as RP server
+
+    B->>S: Starts registration (user name, etc.)
+    Note over S: Generates a challenge (random value) and user.id,<br/>and stores them in the session
+    S-->>B: PublicKeyCredentialCreationOptions
+    B->>B: navigator.credentials.create({ publicKey })
+    Note over B: Checks the caller's origin and the RP ID,<br/>and builds clientDataJSON
+    B->>A: Asks it to create a key pair (RP ID, SHA-256(clientDataJSON), etc.)
+    A->>U: User presence and user verification (touch, fingerprint, PIN, etc.)
+    U->>A: Approves
+    Note over A: Creates a key pair dedicated to the RP ID<br/>and builds authenticator data and the attestation
+    A-->>B: attestationObject
+    B->>S: clientDataJSON + attestationObject (+ transports)
+    Note over S: Verifies with the §7.1 steps and<br/>stores the public key etc. as a credential record
+    S-->>B: Registration complete
+```
+
+## 1. Building the options
+
+The RP server first builds the options to pass to `navigator.credentials.create()` (`PublicKeyCredentialCreationOptions`, <Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />). As JSON, they look like this (binary values are shown in base64url).
+
+```json
+{
+  "publicKey": {
+    "rp": { "id": "example.com", "name": "Example" },
+    "user": {
+      "id": "WkY99f_z3iw_5io4Ny9tOLBzt44vqxHVCxGsE0BOP7nw3aZ3b_WLDmOL7WQA2jCwl-uYuxjRtWyXkwgJX-ltqA",
+      "name": "alice",
+      "displayName": "Alice"
+    },
+    "challenge": "MyAsKMa342PpIZntRK9DZ7XF2a0OUO5GzZm0QBa2uJ0",
+    "pubKeyCredParams": [
+      { "type": "public-key", "alg": -8 },
+      { "type": "public-key", "alg": -7 },
+      { "type": "public-key", "alg": -257 }
+    ],
+    "timeout": 600000,
+    "excludeCredentials": [],
+    "authenticatorSelection": {
+      "residentKey": "required",
+      "requireResidentKey": true,
+      "userVerification": "preferred"
+    },
+    "attestation": "none"
+  }
+}
+```
+
+| Member | Meaning | What the spec requires |
+|---|---|---|
+| `challenge` | A random value the authenticator includes in its signature. It shows that the response was made for this registration | MUST be generated as a random value in a trusted environment such as the server. It MUST have enough entropy to be unguessable, and SHOULD be at least 16 bytes. It MUST match the value in the response (<Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" />) |
+| `rp.id` | The RP ID, the domain that scopes the credential | If omitted, it is the page's host name. A parent domain can also be specified ([RP ID rules](../overview/#rp-id-rules)) |
+| `rp.name` | The RP's display name | Deprecated, but a required member for compatibility. It MAY be the same value as the RP ID (<Spec id="webauthn" anchor="dom-publickeycredentialentity-name">§5.4.1 name</Spec>) |
+| `user.id` | The **user handle**. It is stored on the authenticator and returned when logging in with a passkey | At most 64 bytes. MUST NOT be empty. MUST NOT contain personally identifiable information such as a user name or email address. Authentication and authorization decisions MUST be made on this value, not on `name` or `displayName` (<Spec id="webauthn" sec="5.4.3" anchor="dictionary-user-credential-params" />) |
+| `user.name` / `user.displayName` | Names shown on the passkey selection screen | For display only |
+| `pubKeyCredParams` | The signature algorithms you accept (most preferred first) | To support a wide range of authenticators, SHOULD include at least -8 (EdDSA), -7 (ES256), and -257 (RS256) (<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />) |
+| `excludeCredentials` | The user's already registered credentials | SHOULD list the existing ones, so the same authenticator does not create a second one (same section) |
+| `authenticatorSelection.residentKey` | Whether to create a discoverable credential (passkey) | With `required`, the client MUST return an error if one cannot be created (<Spec id="webauthn" sec="5.4.6" anchor="enum-residentKeyRequirement" />) |
+| `authenticatorSelection.userVerification` | Whether to require user verification (PIN, biometrics, etc.) | `required` / `preferred` (default) / `discouraged` (<Spec id="webauthn" sec="5.8.6" anchor="enum-userVerificationRequirement" />) |
+| `attestation` | Whether you want proof of the authenticator model (attestation) | The default is `none` (<Spec id="webauthn" sec="5.4.7" anchor="enum-attestation-convey" />). See below |
+| `timeout` | How long to wait (milliseconds) | Only a hint. The client MAY override it |
+
+### Why user.id must not be personal information
+
+The user handle is a value that the authenticator may reveal before it performs user verification. So the spec says you MUST NOT put an email address or user name in it, and that you MUST NOT put **a hash of them** either, unless you use a salt that only the RP knows (<Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" />). This is because a hash lets someone brute-force guessable inputs. The spec RECOMMENDS a **random 64-byte value** stored with the account.
+
+The user handle SHOULD NOT be the same value for all accounts. Some authenticators always create a discoverable credential, and with a fixed user handle you could not use such an authenticator with more than one account at the same RP (<Spec id="webauthn" sec="5.4.3" anchor="dictionary-user-credential-params" />).
+
+### About algorithm numbers
+
+The `alg` values are numbers from the IANA COSE Algorithms registry (<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />). -257 (RS256) was registered for WebAuthn in <Spec id="rfc8812" sec="2" />.
+
+<Aside type="note" title="The mismatch with RFC 9864's fully specified algorithms">
+<Spec id="rfc9864" /> defines "fully specified" identifiers that pin down even the curve (-9 ESP256, -19 Ed25519, and so on), and marked the older -7 (ES256) and -8 (EdDSA) as "Deprecated" in the IANA registry. WebAuthn Level 3, however, says that including -9, -51, -52, or -19 in `pubKeyCredParams` is NOT RECOMMENDED (<Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />). Within WebAuthn, -7 is restricted to P-256 and -8 to Ed25519 (<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />), so the meaning is the same, and many implementations do not support the new identifiers. The spec asks you to use the older identifiers instead (or in addition), so this site recommends using the older -7, -8, and -257 with WebAuthn.
+</Aside>
+
+## 2. What is in the response
+
+The `response` of the `PublicKeyCredential` that `create()` returns (an `AuthenticatorAttestationResponse`) holds two main byte strings.
+
+```mermaid
+flowchart TB
+    R["AuthenticatorAttestationResponse"]
+    R --> CD["clientDataJSON<br/>(JSON built by the browser)"]
+    R --> AO["attestationObject<br/>(CBOR built by the authenticator)"]
+    AO --> FMT["fmt: attestation format (e.g. none, packed)"]
+    AO --> ATT["attStmt: attestation statement"]
+    AO --> AD["authData: authenticator data"]
+    AD --> H["rpIdHash / flags / signCount"]
+    AD --> ACD["attestedCredentialData<br/>(aaguid, credentialId, public key)"]
+```
+
+### clientDataJSON
+
+This is JSON assembled by the browser (<Spec id="webauthn" sec="5.8.1" anchor="dictionary-client-data" />). The authenticator signs over its **SHA-256 hash**, so the RP can later check the values the browser saw.
+
+```json
+{"type":"webauthn.create","challenge":"MyAsKMa342PpIZntRK9DZ7XF2a0OUO5GzZm0QBa2uJ0","origin":"https://example.com","crossOrigin":false}
+```
+
+<GoCode file="learn/webauthn/clientdata.go" region="client-data" />
+
+What matters is that **the browser itself**, not the page's JavaScript, writes the `origin`. Whatever a fake site's page does, `origin` holds the fake site's origin.
+
+### attestationObject and CBOR
+
+The `attestationObject` is a map encoded in **CBOR** (<Spec id="rfc8949" />). CBOR is like a "binary version of JSON". In the first byte, the upper 3 bits give the type (major type) and the lower 5 bits give a length or value.
+
+```
+{ "fmt": "none", "attStmt": {}, "authData": h'49960de5...' }
+```
+
+All CBOR used in WebAuthn MUST be encoded as **CTAP2 canonical CBOR** (integers and lengths in the shortest form, no indefinite lengths, map keys in a fixed order). A decoder SHOULD reject CBOR that is not in this form, and duplicate keys (<Spec id="webauthn" sec="2.4" anchor="sctn-conforming-all-classes" />). The decoder in the learning implementation rejects all of these.
+
+<GoCode file="learn/webauthn/cbor.go" region="cbor-head" />
+
+<GoCode file="learn/webauthn/cbor.go" region="cbor-map" />
+
+### The byte layout of authenticator data
+
+`authData` is not CBOR. It is a byte string with a fixed layout (<Spec id="webauthn" sec="6.1" anchor="sctn-authenticator-data" />).
+
+| Position | Length | Name | Content |
+|---|---|---|---|
+| 0 | 32 | `rpIdHash` | SHA-256 of the RP ID |
+| 32 | 1 | `flags` | Bit 0: UP, 2: UV, 3: BE, 4: BS, 6: AT, 7: ED (1 and 5 are reserved) |
+| 33 | 4 | `signCount` | Signature counter (a big-endian 32-bit unsigned integer) |
+| 37 | variable | `attestedCredentialData` | Only when the AT flag is set |
+| … | variable | `extensions` | Only when the ED flag is set (a CBOR map) |
+
+`attestedCredentialData` contains the following (<Spec id="webauthn" sec="6.5.1" anchor="sctn-attested-credential-data" />).
+
+| Length | Name | Content |
+|---|---|---|
+| 16 | `aaguid` | An ID for the authenticator model (or the passkey provider) |
+| 2 | `credentialIdLength` | Length of the credential ID (big-endian). MUST be 1023 or less |
+| L | `credentialId` | The credential ID |
+| variable | `credentialPublicKey` | The public key in COSE_Key format (CBOR) |
+
+The length of the public key is written nowhere. You read one CBOR item and learn where it ends from the number of bytes consumed.
+
+<GoCode file="learn/webauthn/authdata.go" region="parse-authdata" />
+
+### The public key in COSE_Key format
+
+The public key is represented as a COSE_Key (<Spec id="rfc9052" sec="7" />), a CBOR map. The spec gives this example of an ES256 public key (<Spec id="webauthn" sec="6.5.1.1" anchor="sctn-encoded-credPubKey-examples" />).
+
+```
+{
+   1:   2,  ; kty: EC2 (elliptic curve)
+   3:  -7,  ; alg: ES256
+  -1:   1,  ; crv: P-256
+  -2:   x,  ; x coordinate (32 bytes)
+  -3:   y   ; y coordinate (32 bytes)
+}
+```
+
+`credentialPublicKey` MUST contain `alg`, and MUST NOT contain any other OPTIONAL parameters (<Spec id="webauthn" sec="6.5.1" anchor="sctn-attested-credential-data" />). There are also further constraints: an ES256 key MUST have crv 1 (P-256) and MUST NOT use a compressed point, and an EdDSA key MUST have crv 6 (Ed25519) (<Spec id="webauthn" sec="5.8.5" anchor="sctn-alg-identifier" />). A note in the same section cautions that implementations should check that the point they receive is actually on the curve.
+
+<GoCode file="learn/webauthn/cose.go" region="cose-ec2" />
+
+## 3. The RP's verification steps (§7.1)
+
+Now the main part. The RP MUST verify the response with the following steps (<Spec id="webauthn" sec="7.1" anchor="sctn-registering-a-new-credential" />). Steps 1 to 4 are done in the browser's JavaScript, and steps 5 and later are the server-side verification.
+
+### Steps 1–4: The call in the browser
+
+| Step | Content |
+|---|---|
+| 1 | Build `options` (see "Options" above) |
+| 2 | Call `navigator.credentials.create(options)`. If it fails, show the user an error they can understand |
+| 3 | Abort if `response` is not an `AuthenticatorAttestationResponse` |
+| 4 | Get the extension results with `getClientExtensionResults()` |
+
+### Steps 5–11: Verifying clientDataJSON
+
+| Step | What to check | What it prevents |
+|---|---|---|
+| 5 | Decode `clientDataJSON` as UTF-8 (strip a leading BOM) | — |
+| 6 | Parse it as JSON | — |
+| 7 | `type` is `"webauthn.create"` | A response from authentication (`webauthn.get`) being reused for registration |
+| 8 | `challenge` matches the base64url of the challenge issued for this ceremony | Replay of an old response |
+| 9 | `origin` is an origin the RP expects (<Spec id="webauthn" sec="13.4.9" anchor="sctn-validating-origin" />) | A credential created on a fake site or an unexpected subdomain |
+| 10 | If `crossOrigin` is `true`, the RP expects to run inside a cross-origin iframe | Unexpected embedding |
+| 11 | If `topOrigin` is present, (11.1) the RP expects to run inside an iframe, and (11.2) `topOrigin` is the origin of a parent page that is allowed to embed it | Embedding in an unexpected site |
+
+<GoCode file="learn/webauthn/clientdata.go" region="verify-client-data" />
+
+<Aside type="caution" title="Compare the origin by exact match">
+§13.4.9 says you MUST NOT accept an unexpected `origin`, and that an app served from a single origin SHOULD require an exact match. A prefix match, or a check like "contains `example.com`", would let `https://example.com.evil.test` through.
+</Aside>
+
+### Steps 12–19: Verifying authenticator data
+
+| Step | What to check | What it prevents, and why |
+|---|---|---|
+| 12 | Compute the SHA-256 of `clientDataJSON` (used when verifying the attestation signature) | — |
+| 13 | CBOR-decode `attestationObject` to get `fmt`, `authData`, and `attStmt` | — |
+| 14 | `rpIdHash` matches the SHA-256 of the RP ID the RP expects | Bringing in a credential made for a different RP ID |
+| 15 | Unless `options.mediation` is `conditional`, the UP flag is set | A credential created without user involvement |
+| 16 | If the RP requires user verification for this registration, the UV flag is set | A registration without user verification |
+| 17 | If BE is 0, BS is also 0 | A combination that is not allowed (<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" />) |
+| 18 | Evaluate BE if you use it for UX or policy | — |
+| 19 | Evaluate BS if you use it for UX or policy | — |
+
+The exception in step 15 is for **conditional create**, added in L3 (a feature that automatically creates a passkey without waiting for user action, for example right after the user logs in with a password). You check whether the client supports this feature with `conditionalCreate` in `getClientCapabilities()` (<Spec id="webauthn" sec="5.1.3" anchor="sctn-createCredential" />).
+
+### Step 20: Checking the algorithm
+
+| Step | What to check |
+|---|---|
+| 20 | The public key's `alg` matches one of the algorithms you listed in `pubKeyCredParams` |
+
+### Steps 21–24: Verifying the attestation
+
+| Step | Content |
+|---|---|
+| 21 | Match `fmt`, case-sensitively, against the identifiers of the attestation formats you support |
+| 22 | Verify `attStmt` with the verification procedure for that format (§8) |
+| 23 | If it verified, get the trust anchors (root certificates) to accept for that format and type. Example: look them up by `aaguid` in the FIDO Metadata Service |
+| 24 | Decide whether to trust it. For no attestation (None), whether the RP's policy allows that. For Self, whether that is allowed. Otherwise, whether the certificate chain leads to an accepted root certificate. If it is not trustworthy, the RP SHOULD fail the registration |
+
+"Attestation" below explains this in more detail.
+
+### Steps 25–26: Checking the credential ID
+
+| Step | What to check | Strength |
+|---|---|---|
+| 25 | `credentialId` is 1023 bytes or less | SHOULD fail if it is longer |
+| 26 | `credentialId` is not yet registered to any user | SHOULD fail if it is already registered |
+
+Step 26 anticipates a concrete attack. According to the spec's note, attestation types other than self attestation do not include a self-signature to "explicitly prove possession of the credential private key at registration time". Suppose an attacker somehow obtains a victim's credential ID and public key and can register them **to the attacker's own account**. If the RP accepts that and replaces the victim's existing registration, then when the credential is discoverable (a passkey), the next time the victim logs in with the passkey, **they are logged in to the attacker's account**. Data the victim then saves can be read by the attacker.
+
+<Aside type="caution" title="Do not assume the library checks this">
+Step 26 can be checked only by looking at the whole database, so it is often the app's responsibility rather than the library's. For example, go-webauthn (v0.18.2) does not do this check. Putting a unique constraint on the credential ID column is the reliable way (see the [Go guide](../../../guides/client/passkey-go/)).
+</Aside>
+
+### Steps 27–29: Storing the record
+
+| Step | Content |
+|---|---|
+| 27 | Create a **credential record**. Required fields: `type`, `id` (the credential ID), `publicKey`, `signCount`, `uvInitialized` (the value of the UV flag), `transports` (the value of `getTransports()`), `backupEligible` (BE), and `backupState` (BS). OPTIONAL: `attestationObject`, `attestationClientDataJSON`, `rpId` |
+| 28 | Process the extension outputs. Output for an extension you did not request can arrive, and an extension you requested can be ignored, so the RP MUST be prepared for both |
+| 29 | If all of the above succeeded, store the record with the account that `pkOptions.user` indicates |
+
+The learning implementation puts steps 5 to 28 into one function. The step numbers in the comments are the spec's numbers.
+
+<GoCode file="learn/webauthn/registration.go" region="verify-registration" />
+
+<GoCode file="learn/webauthn/registration.go" region="credential-record" />
+
+## Attestation
+
+**Attestation** is proof that "this public key was created inside this model of authenticator" (<Spec id="webauthn" sec="6.5" anchor="sctn-attestation" />). It uses an attestation key embedded by the authenticator maker to sign the authenticator data that contains the new public key.
+
+### Types and formats
+
+The attestation **types** (<Spec id="webauthn" sec="6.5.3" anchor="sctn-attestation-types" />):
+
+| Type | Key used for the signature | What you learn |
+|---|---|---|
+| Basic | An attestation key shared by one model (a batch) | The authenticator model |
+| Self | The private key of the newly created credential itself | Only that it was signed with the private key matching that public key. You do not learn the model |
+| AttCA | A key that a TPM or similar obtains from an Attestation CA | The authenticator model |
+| AnonCA | A key an anonymization CA issues per credential | The authenticator model (individual devices cannot be tracked) |
+| None | — | Nothing |
+
+The attestation **formats** (`fmt`) are defined in §8 (<Spec id="webauthn" sec="8" anchor="sctn-defined-attestation-formats" />): `packed`, `tpm`, `android-key`, `android-safetynet`, `fido-u2f`, `none`, `apple`, and `compound`.
+
+The learning implementation shows the verification steps for the `packed` format (<Spec id="webauthn" sec="8.2" anchor="sctn-packed-attestation" />). If there is an `x5c` (a certificate chain), it verifies the signature with the certificate's key. If not (Self), it verifies with the credential's public key.
+
+<GoCode file="learn/webauthn/attestation.go" region="verify-packed" />
+
+### Do you need attestation?
+
+The default value of `attestation` is `none`. In this case, even if the authenticator creates an attestation other than Self, **the client replaces it with None** (<Spec id="webauthn" sec="5.4.7" anchor="enum-attestation-convey" />). For many consumer services, leaving it at `none` is fine.
+
+In Level 3, with `none` the client replaces only `fmt` and `attStmt`, and the `aaguid` inside the authenticator data is left as is (<Spec id="webauthn" sec="5.1.3" anchor="sctn-createCredential" />). But there is no attestation signature, so `aaguid` is only the authenticator's own claim. This site recommends limiting its use to something like showing which password manager created the passkey, and not using it for security decisions.
+
+Attestation is useful when **the authenticator model matters to your policy**, for example "only allow a specific model of security key" or "only FIPS-certified authenticators". There is also a value, `enterprise`, for internal use where you want to identify individual devices. A user agent MUST NOT provide enterprise attestation unless the RP ID is allowed by its configuration (same section).
+
+If you request attestation, understand the following.
+
+- **You need to manage trust anchors**: you must obtain the root certificates for step 23, for example from the FIDO Metadata Service, and keep them up to date
+- **It does not prevent a man-in-the-middle at registration**: the spec cautions that attestation alone cannot confirm whether the credential was created by the authenticator the user intended or by a man in the middle (<Spec id="webauthn" sec="13.4.4" anchor="sctn-attestation-limitations" />, non-normative)
+- **Privacy impact**: attestation certificates can be used to track users, so with Basic attestation the same certificate is shared by many devices. The spec cites the FIDO UAF requirement (shared by at least 100,000 devices) as a guide (<Spec id="webauthn" sec="14.4.1" anchor="sctn-attestation-privacy" />)
+
+<Aside type="note" title="Synced passkeys and attestation">
+With a synced passkey, the private key is copied to multiple devices. This does not fit well with the premise of attestation, "created inside this safe area of this model", so it is common to operate with `attestation: "none"`. Where high assurance is needed, also consider limiting yourself to credentials with BE = 0 (see the [overview article](../overview/#synced-passkeys-and-device-bound-passkeys)).
+</Aside>
+
+## Attacks and defenses
+
+| Attack | What happens | Steps that prevent it |
+|---|---|---|
+| Registration on a phishing site | A response created with a fake site's origin is sent to the real site | Steps 9 (origin) and 14 (rpIdHash) |
+| Replay | A previous registration response is sent again | Step 8 (challenge), and discarding the challenge after one use |
+| Mixing up responses | An authentication response is sent as a registration | Step 7 (type) |
+| Registering someone else's credential ID | The victim is logged in to the attacker's account | Step 26 |
+| Tampered public key | A point not on the curve, or similar, fools signature verification | Step 20 and strict validation of the COSE_Key |
+| Information leak from user.id | The user handle is read from the authenticator and reveals an email address or similar | Make user.id a random 64-byte value |
+
+## Common mistakes
+
+| Mistake | What to do instead |
+|---|---|
+| Generating the challenge on the client, or using a fixed value | Generate a random value on the server each time and keep it on the server (<Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" />) |
+| Not discarding the challenge after verification | Delete it after one use |
+| Putting a user name or email address (or its hash) in `user.id` | Use a random 64-byte value |
+| Comparing `origin` by partial match | Compare by exact match against the list of expected origins |
+| Not checking for duplicate credential IDs | Add a unique constraint and fail if the ID is already registered |
+| Not storing BE, BS, and transports | Store them in the credential record (storing the latest BE/BS values is RECOMMENDED, and transports is a field of step 27) |
+| Leaving `excludeCredentials` empty | List the user's existing credentials |
+
+## Summary
+
+- In the options, generate and store the challenge on the server, and make `user.id` a random 64-byte value
+- The response is two things: `clientDataJSON` (JSON built by the browser) and `attestationObject` (CBOR built by the authenticator)
+- The core of the §7.1 verification is type, challenge, origin, rpIdHash, UP/UV, alg, and duplicate credential IDs
+- The default `none` attestation is often enough. If you request attestation, you need to manage trust anchors
+- The stored record should include not only the public key but also signCount, uvInitialized, transports, BE, and BS
+
+## What to read next
+
+- [Authentication (verifying an assertion)](../authentication/): verifying a login with the stored record
+- [Adding passkeys to a Go web app](../../../guides/client/passkey-go/): the implementation with go-webauthn, and the parts the app owns
+- [How WebAuthn, Passkeys, and FIDO2 Relate](../overview/): the basics of RP ID, UP/UV, and BE/BS

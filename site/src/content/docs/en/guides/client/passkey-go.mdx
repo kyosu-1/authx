@@ -1,0 +1,279 @@
+---
+title: Adding Passkeys to a Go Web App
+description: Steps for adding passkey (discoverable credential) sign-up and login, plus autofill in the user name field (conditional UI), to a Go web app with github.com/go-webauthn/webauthn. Focuses on what the library does not do for you.
+sidebar:
+  order: 6
+specs: [webauthn]
+verified: 2026-12-06
+audience: client
+---
+
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+In this guide, you add **passkey sign-up and login** to a Go web app. Users can log in without typing a user name, and passkeys also appear in the autofill suggestions of the user name field. The library is [`github.com/go-webauthn/webauthn`](https://pkg.go.dev/github.com/go-webauthn/webauthn) (v0.18.2), and the browser side is plain JavaScript.
+
+The mechanism itself is explained in [Registration (Creating a Credential)](../../../protocols/webauthn/registration/) and [Authentication (Verifying an Assertion)](../../../protocols/webauthn/authentication/). This page sticks to "what to write, and in what order".
+
+## What you will build
+
+<FileTree>
+- practice/webauthn/passkey/
+  - passkey.go Configuration, storage of users and credentials, and the registration and login handlers
+  - passkey_test.go Tests of the whole flow and of attack scenarios, using a software authenticator
+  - static/
+    - index.html The login page (an input field with `autocomplete="username webauthn"`)
+    - passkey.js The JavaScript that calls `navigator.credentials`
+</FileTree>
+
+The full code is in [practice/webauthn/passkey](https://github.com/kyosu-1/authx/tree/main/practice/webauthn/passkey). The tests use the software authenticator in [learn/webauthn/webauthntest](https://github.com/kyosu-1/authx/tree/main/learn/webauthn/webauthntest) in place of the browser and the authenticator.
+
+## What the library does and what your app does
+
+go-webauthn takes care of building the options and most of the §7.1 and §7.2 verification steps. The following items remain **the app's responsibility**.
+
+| Task | Who does it | Basis |
+|---|---|---|
+| Generating the challenge and building the options | Library | <Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" /> |
+| Verifying clientDataJSON, rpIdHash, UP/UV, BE/BS, and the signature | Library | <Spec id="webauthn" sec="7.1" anchor="sctn-registering-a-new-credential" />, <Spec id="webauthn" sec="7.2" anchor="sctn-verifying-assertion" /> |
+| Checking that the account in `userHandle` holds that credential | Library (the app passes in a function that looks up the account) | §7.2 step 6 |
+| Making the user handle (`user.id`) a random value with no personal information | **App** | <Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" /> |
+| Storing session data (including the challenge) on the server and using it only once | **App** | <Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" /> |
+| Checking that the credential ID is not already registered to another user | **App** | §7.1 step 26 |
+| Storing the credential record (public key, signCount, flags, transports) | **App** | §7.1 steps 27 and 29 |
+| Writing signCount, BS, and so on back after authentication | **App** | §7.2 step 24 |
+| What to do when the signature counter does not increase | **App** | §7.2 step 22 |
+| Registering multiple passkeys, and account recovery | **App** | <Spec id="webauthn" sec="13.4.6" anchor="sctn-credential-loss-key-mobility" />, <Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" /> |
+
+## Steps
+
+<Steps>
+
+1. ### Decide the RP ID and origin, and build the configuration
+
+   The **RP ID** is the domain that scopes the passkey. Registered passkeys are bound to the RP ID, so you cannot change it later ([RP ID rules](../../../protocols/webauthn/overview/#rp-id-rules)). The **origin** is the value the browser writes into `clientDataJSON` (such as `https://example.com`). go-webauthn compares it with the configured origins by scheme, host, and port (no prefix matching, and no allowance for subdomains).
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="config" />
+
+   - In `RPOrigins`, list **every** origin that serves the login page, **in full**. Allowing subdomains broadly can be abused if an attacker's script runs on any one of them (<Spec id="webauthn" sec="13.4.8" anchor="sctn-code-injection" />)
+   - `RPDisplayName` becomes `rp.name`. It is deprecated in the spec but a required member, and go-webauthn also returns an error at the start of registration if it is empty
+   - During development you can set `RPID: "localhost"` and `RPOrigins: []string{"http://localhost:8080"}`. `http` is allowed only for `localhost`
+
+2. ### Build the user model
+
+   Create a type that satisfies go-webauthn's `webauthn.User` interface. The important part is the **user handle** that `WebAuthnID()` returns.
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="user" />
+
+   - The user handle is stored on the authenticator, and it can be read out before user verification. You MUST NOT use a user name, an email address, or a hash of them. A random 64-byte value is RECOMMENDED (<Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" />)
+   - Keep it in a column separate from the database primary key, and do not change it for the life of the account. When logging in with a passkey, you look up the account by this value
+
+3. ### Build the credential store
+
+   When registration succeeds, go-webauthn returns a `webauthn.Credential`. Bind it to the user and store it.
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="store" />
+
+   The fields to store, and how they map to go-webauthn's fields, are as follows (§7.1 step 27).
+
+   | Credential record field | `webauthn.Credential` field |
+   |---|---|
+   | `id` | `ID` (**add a unique constraint**) |
+   | `publicKey` | `PublicKey` (the COSE_Key bytes) |
+   | `signCount` | `Authenticator.SignCount` |
+   | `uvInitialized` | `Flags.UserVerified` |
+   | `transports` | `Transport` |
+   | `backupEligible` | `Flags.BackupEligible` |
+   | `backupState` | `Flags.BackupState` |
+
+   The `Credential` struct has JSON tags, so you can also store it whole as JSON. But keep the mapping between credential ID and user in separate columns, for lookup and for the unique constraint.
+
+   <Aside type="caution" title="go-webauthn does not check for duplicate credential IDs">
+   §7.1 step 26 says the RP SHOULD fail the registration if the credential ID is already registered to any user. This prevents an attack in which an attacker registers a victim's credential ID and public key to their own account and gets the victim logged in to the attacker's account ([explanation](../../../protocols/webauthn/registration/#steps-2526-checking-the-credential-id)). `FinishRegistration` in go-webauthn v0.18.2 does not do this check, so the example checks it in `AddCredential`. In production, guarantee it with a database unique constraint.
+   </Aside>
+
+4. ### Store the session data on the server
+
+   `BeginRegistration` and `BeginDiscoverableMediatedLogin` return a `*webauthn.SessionData` along with the options to give to the browser. It contains the **challenge**. You need to pass the same one when you call `Finish*`.
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="ceremony" />
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="ceremony-store" />
+
+   - Store `SessionData` **on the server**, and give the browser only an unguessable ID in a cookie. If you put it directly into an unsigned cookie, the challenge can be rewritten
+   - After you retrieve it, **delete it whether verification succeeds or fails**. This keeps the same challenge from being verified twice (replay protection)
+   - Give it an expiration. §13.4.3 says the challenge's validity SHOULD be about the upper bound of the recommended timeout (10 minutes, <Spec id="webauthn" sec="15.1" anchor="sctn-timeout-recommended-range" />)
+   - Also store the kind (`kind`), so a registration session is not mixed up with a login session
+
+5. ### Write the registration handler
+
+   If the user is not logged in, create a new account (sign-up). If they are logged in, add a passkey to that account.
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="register-begin" />
+
+   - `WithExclusions` lists the user's existing passkeys in `excludeCredentials`, so the same authenticator does not create a second passkey (SHOULD, <Spec id="webauthn" sec="5.4" anchor="dictionary-makecredentialoptions" />)
+   - `CredentialParametersRecommendedL3()` returns -8 (EdDSA), -7 (ES256), and -257 (RS256), the three that WebAuthn L3 says SHOULD be included at a minimum
+   - `attestation` is left at the default `none`. For consumer services, this is usually enough ([Do you need attestation?](../../../protocols/webauthn/registration/#do-you-need-attestation))
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="register-finish" />
+
+   If `FinishRegistration` returns no error, the §7.1 verification (challenge, origin, rpIdHash, UP, alg, BE/BS, and so on) has passed. Checking for a duplicate credential ID and storing the credential after that are the app's job.
+
+6. ### Write the login handler
+
+   Log the user in with a passkey without asking for a user name. `allowCredentials` is empty.
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="login-begin" />
+
+   <GoCode file="practice/webauthn/passkey/passkey.go" region="login-finish" />
+
+   - You pass `FinishPasskeyLogin` a function that looks up the user from `userHandle`. go-webauthn checks that the user holds the credential with `rawID`, and that `userHandle` matches the user's `WebAuthnID()` (§7.2 step 6)
+   - The returned `Credential` reflects the new `SignCount` and `Flags.BackupState`. **Always store it again** (§7.2 step 24)
+   - If the signature counter did not increase, go-webauthn does not return an error. It only sets `Authenticator.CloneWarning` to `true`. How to handle it is up to the app. The example rejects the login and asks the user to use another passkey or account recovery. go-webauthn does not clear this flag automatically, so if you store it as `true` as the example does, **that passkey can never be used to log in again**. Prepare a process in which, after you investigate and find no problem, an administrator clears the flag or the user registers the passkey again ([Signature counter](../../../protocols/webauthn/authentication/#signature-counter))
+   - When login succeeds, **issue a new** session ID (a defense against session fixation)
+
+7. ### Write the browser side
+
+   WebAuthn Level 3 has `PublicKeyCredential.parseCreationOptionsFromJSON()` (<Spec id="webauthn" sec="5.1.8" anchor="sctn-parseCreationOptionsFromJSON" />) and `parseRequestOptionsFromJSON()` (<Spec id="webauthn" sec="5.1.9" anchor="sctn-parseRequestOptionsFromJSON" />), which convert the JSON you receive from the server directly into options for `create()` / `get()`, and `toJSON()` (<Spec id="webauthn" anchor="dom-publickeycredential-tojson">§5.1 toJSON()</Spec>), which turns the result into JSON. You do not need to write the base64url and binary conversion yourself. The `publicKey` in the JSON that go-webauthn returns (`{"publicKey": {...}}`) is in a form you can pass as is.
+
+   First, check whether these APIs exist.
+
+   ```js
+   export function supportsPasskeyJSON() {
+     return (
+       typeof PublicKeyCredential !== "undefined" &&
+       typeof PublicKeyCredential.parseCreationOptionsFromJSON === "function" &&
+       typeof PublicKeyCredential.parseRequestOptionsFromJSON === "function"
+     );
+   }
+   ```
+
+   Registration (sign-up, or adding a passkey):
+
+   ```js
+   // Sign up (or, if already logged in, add a passkey to that account).
+   export async function registerPasskey(username) {
+     // The server returns {"publicKey": {...}} (PublicKeyCredentialCreationOptionsJSON)
+     const { publicKey } = await postJSON("/passkey/register/begin", { username });
+     const credential = await navigator.credentials.create({
+       publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(publicKey),
+     });
+     // toJSON() returns a RegistrationResponseJSON. All binary values are already base64url strings
+     return postJSON("/passkey/register/finish", credential.toJSON());
+   }
+   ```
+
+   Offering passkeys in the user name field's autofill suggestions (conditional UI):
+
+   ```html
+   <input name="username" autocomplete="username webauthn" required>
+   ```
+
+   ```js
+   // Offers passkeys as autofill candidates in the user name field (conditional mediation).
+   // The input field needs autocomplete="username webauthn" (§5.1.4.1).
+   // The Promise does not resolve until the user picks a candidate.
+   export async function startConditionalUI() {
+     if (!supportsPasskeyJSON()) return null;
+     // §5.1.4: before using conditional mediation, check whether it is supported (SHOULD)
+     if (!(await PublicKeyCredential.isConditionalMediationAvailable?.())) return null;
+
+     const { publicKey, mediation } = await postJSON("/passkey/login/begin?mediation=conditional");
+     conditionalRequest = new AbortController();
+     try {
+       const credential = await navigator.credentials.get({
+         mediation, // "conditional"
+         publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
+         signal: conditionalRequest.signal,
+       });
+       return await postJSON("/passkey/login/finish", credential.toJSON());
+     } catch (err) {
+       if (err.name === "AbortError") return null; // switched to login with the button
+       throw err;
+     }
+   }
+   ```
+
+   The "Log in with a passkey" button (a modal selection screen):
+
+   ```js
+   // The "Log in with a passkey" button. A modal selection screen appears.
+   export async function signInWithPasskey() {
+     // Abort any pending conditional request first (major browsers do not accept multiple get() calls at the same time)
+     conditionalRequest?.abort();
+     const { publicKey } = await postJSON("/passkey/login/begin");
+     const credential = await navigator.credentials.get({
+       publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(publicKey),
+     });
+     return postJSON("/passkey/login/finish", credential.toJSON());
+   }
+   ```
+
+   Support in the major browsers is as follows (MDN's browser-compat-data, as of 2026-12-04. Edge uses the same version numbers as Chrome, and Safari on iOS the same as Safari on macOS).
+
+   | API | Chrome / Edge | Firefox | Safari |
+   |---|---|---|---|
+   | `parseCreationOptionsFromJSON()` / `parseRequestOptionsFromJSON()` / `toJSON()` | 129 | 119 | 18.4 |
+   | `isConditionalMediationAvailable()` | 108 | 119 | 16 |
+   | `getClientCapabilities()` | 133 | 135 | 17.4 |
+
+   <Aside type="note" title="Supporting browsers without the JSON conversion APIs">
+   Older browsers do not have `parseCreationOptionsFromJSON` and the others. In that case, you write the conversion yourself. Convert `challenge`, `user.id`, `excludeCredentials[].id`, and `allowCredentials[].id` from base64url to `ArrayBuffer` before passing them to `create()` / `get()`, and convert the result's `rawId`, `clientDataJSON`, `attestationObject`, `authenticatorData`, `signature`, and `userHandle` to base64url before sending them (base64url is without padding, <Spec id="webauthn" sec="3" anchor="sctn-dependencies" />). In the example, if the API is missing, the page does not show the passkey UI and only displays a message.
+   </Aside>
+
+8. ### Provide a way to recover the account
+
+   If you let users log in with passkeys alone, you must decide **how a user who has lost all their passkeys gets back into the account**. The spec does not define how to back up keys. Instead, it asks for multiple credentials to be registered.
+
+   - The RP SHOULD **let an account register multiple credentials, and encourage users to do so** (<Spec id="webauthn" sec="13.4.6" anchor="sctn-credential-loss-key-mobility" />). In the example, starting registration while logged in adds a passkey to the existing account
+   - For a user who has only BE = 0 (device-bound) passkeys, the RP SHOULD provide a way to register an additional authenticator or to recover the account (<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" />). `/me` returns each passkey's BE/BS so you can use it for this guidance
+   - When BS goes from 1 to 0 (the passkey is no longer backed up) and the user has no other credential, the RP SHOULD guide the user to add one (same section)
+
+   Recovery methods (confirmation by email, identity verification at a support desk, and so on) tend to be **weaker paths than the passkey**. Attackers target the weakest path, so combine countermeasures such as sending notifications on recovery and limiting important operations for a period afterward.
+
+   <Aside type="note" title="Telling the browser a passkey was deleted">
+   Even if a user deletes a passkey on your site, it remains in the authenticator or password manager and keeps showing up as a candidate at login. With the WebAuthn Level 3 signal API (<Spec id="webauthn" sec="5.1.10" anchor="sctn-signal-methods" />), you can tell the client with `signalUnknownCredential()` and similar methods that "this credential ID can no longer be used". According to MDN's browser-compat-data (as of 2026-12-04), Chrome 132 and Safari 26 support it, and Firefox does not.
+   </Aside>
+
+9. ### Check the attack scenarios with tests
+
+   Use the software authenticator in place of the browser and authenticator, and run the whole flow against an `httptest` server.
+
+   <GoCode file="practice/webauthn/passkey/passkey_test.go" region="test-flow" />
+
+   Besides the normal case, the tests also check that these are rejected: "a phishing site's origin", "a different RP ID", "an old challenge", "no UP", "an expired challenge", "registering someone else's credential ID", and "a rolled-back signature counter".
+
+   <GoCode file="practice/webauthn/passkey/passkey_test.go" region="test-duplicate" />
+
+   ```sh
+   go test ./practice/webauthn/passkey/
+   ```
+
+</Steps>
+
+## Checklist
+
+- [ ] You decided the RP ID, and `RPOrigins` lists the origins that serve the login page in full
+- [ ] `user.id` (the user handle) is a random 64-byte value and contains no personal information or hash of it
+- [ ] `SessionData` is stored on the server, and the browser gets only an unguessable ID
+- [ ] `SessionData` is deleted after one use and has an expiration
+- [ ] The credential ID has a unique constraint, and registering an already registered ID is rejected
+- [ ] The credential record stores the public key, signCount, UV, transports, BE, and BS
+- [ ] signCount and BS are written back at every login
+- [ ] You decided how to handle `CloneWarning`
+- [ ] `excludeCredentials` lists the existing passkeys
+- [ ] One account can register multiple passkeys
+- [ ] There is a way to recover when all passkeys are lost
+- [ ] The conditional UI input field has `autocomplete="username webauthn"`
+- [ ] Error details go to the logs, and users get only generic messages
+
+<Aside type="caution" title="Before taking this example to production">
+The example keeps users, credentials, session data, and login sessions in in-memory maps. If you run on multiple servers, replace them with a database and a shared store such as Redis. You also need a mechanism to clean up expired session data. In addition, the sign-up handler returns whether a user name is already taken, so it can be used for user name enumeration. Also consider the countermeasures in the spec's privacy section (<Spec id="webauthn" sec="14.6.2" anchor="sctn-username-enumeration" />).
+</Aside>
+
+## What to read next
+
+- [Registration (Creating a Credential)](../../../protocols/webauthn/registration/): the §7.1 verification steps that go-webauthn performs internally
+- [Authentication (Verifying an Assertion)](../../../protocols/webauthn/authentication/): the §7.2 verification steps, conditional mediation, and the signature counter
+- [How WebAuthn, Passkeys, and FIDO2 Relate](../../../protocols/webauthn/overview/): RP ID, UP/UV, and synced passkeys with BE/BS

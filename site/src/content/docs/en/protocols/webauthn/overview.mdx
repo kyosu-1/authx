@@ -1,0 +1,238 @@
+---
+title: How WebAuthn, Passkeys, and FIDO2 Relate
+description: Starting from the problems of passwords and phishing, this page sorts out what WebAuthn, CTAP, FIDO2, and passkeys each refer to, following the definitions in the specs. It also covers RP ID scoping, UP and UV, synced passkeys, and the BE/BS flags.
+sidebar:
+  order: 1
+specs: [webauthn, ctap, nist-800-63b]
+verified: 2026-12-06
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+**WebAuthn** (Web Authentication) is a web standard for logging in with **public-key cryptography** instead of a password. The server receives only a public key, and the private key never leaves the user's device or security key. The key is also created **bound to the site's domain**, so it cannot be used on a fake site at all.
+
+"Passkey", "FIDO2", and "WebAuthn" are often used interchangeably, but they refer to different things. This article sorts out how they relate, following the definitions in the specs.
+
+<Aside type="tip" title="What you will learn">
+- How WebAuthn prevents phishing, which passwords (and one-time passwords) cannot prevent
+- The three actors: the RP, the client (browser), and the authenticator
+- How WebAuthn, CTAP, FIDO2, and passkeys relate
+- Synced passkeys vs. device-bound passkeys, and the BE/BS flags
+- The difference between UP (user presence) and UV (user verification)
+- The rules for the RP ID
+</Aside>
+
+## What is wrong with passwords?
+
+Logging in with a password assumes that **both the user and the server know the same secret**. Several problems follow from this assumption.
+
+| Problem | What happens |
+|---|---|
+| Leak from the server | Even when hashed, weak passwords are recovered by brute force |
+| Reuse | A password leaked from another service is used to log in to your account (credential stuffing) |
+| Phishing | The user types their own password into a fake site |
+
+Adding a second factor (an SMS code or a one-time password from an authenticator app) does not fully stop phishing. The fake site can simply relay the code it received from the user to the real site on the spot. NIST SP 800-63B-4 also says that manually entered one-time passwords and out-of-band authentication SHALL NOT be considered phishing-resistant, because "the manual entry does not bind the authenticator output to the specific session being authenticated" (<Spec id="nist-800-63b" sec="3.2.5" anchor="verifimpers" />).
+
+## The basic idea of WebAuthn
+
+In WebAuthn, the user's **authenticator** (a mechanism built into a smartphone or PC, a USB security key, and so on) creates a new key pair for each site.
+
+- **Registration**: The authenticator creates a key pair and gives the public key to the site (the RP). The site stores the public key.
+- **Authentication**: The site sends a random value (a challenge), and the authenticator signs it with the private key. The site verifies the signature with the stored public key.
+
+The server stores only public keys, so a leaked database cannot be used to log in. Each site gets a different key, so there is no reuse.
+
+The key to phishing resistance is that **the key is bound to the site's domain (the RP ID)**. The spec defines that a public key credential can be used only by a party with the same RP ID as the one used at registration (<Spec id="webauthn" anchor="rp-id">WebAuthn §4 RP ID</Spec>). It is the browser, not the page's JavaScript, that decides which domain the call came from. The spec's introduction explains that this scoping is "enforced jointly by conforming User Agents and authenticators" (that is, the browser and the authenticator) (<Spec id="webauthn" sec="1" anchor="sctn-intro" />).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Browser
+    participant E as Fake site<br/>(examp1e.com)
+    participant R as Real site<br/>(example.com)
+
+    U->>B: Opens the fake site from a link in an email
+    B->>E: Loads the page
+    E->>R: Gets a login challenge from the real site
+    E-->>B: Passes the challenge and calls navigator.credentials.get()
+    Note over B: The caller's origin is https://examp1e.com<br/>→ treats the RP ID as examp1e.com
+    Note over B: Passkeys for example.com are not offered<br/>(the RP ID differs)
+    B-->>E: No usable passkey
+    Note over E,R: Even if the fake site got a signature some other way,<br/>the signed data contains origin = https://examp1e.com and<br/>rpIdHash = SHA-256("examp1e.com"),<br/>so the real site's verification rejects it
+```
+
+Even if the user does not notice the fake site, the browser checks the domain and chooses which keys to offer, so the passkey cannot be used on the fake site. NIST SP 800-63B-4 cites WebAuthn as an example of verifier name binding, a method that achieves phishing resistance by "choosing an authenticator secret based on the authenticated domain name of the verifier" (<Spec id="nist-800-63b" anchor="verifier-name-binding">NIST SP 800-63B-4 §3.2.5.2</Spec>).
+
+<Aside type="note" title="The RP also checks the origin">
+In WebAuthn, the RP (the server) MUST also check the origin contained in the signed data (<Spec id="webauthn" sec="13.4.9" anchor="sctn-validating-origin" />). The spec positions this as an "additional layer of protection" in case a faulty authenticator fails to enforce the credential's scope. [Registration](../registration/) and [Authentication](../authentication/) cover the details.
+</Aside>
+
+## The actors
+
+WebAuthn has three actors.
+
+| Name | Name in the spec | Example | Role |
+|---|---|---|---|
+| The site | **WebAuthn Relying Party (RP)** | The web app at `example.com` (server + the page's JavaScript) | Issues challenges, verifies responses, and stores public keys |
+| The browser | **Client** (WebAuthn Client) | Chrome, Safari, Firefox | Provides the JavaScript API, checks the caller's origin, and talks to the authenticator |
+| The authenticator | **Authenticator** | A mechanism built into the device, a password manager, a USB security key | Creates key pairs, protects private keys, and signs |
+
+Authenticators come in two kinds, depending on how they connect to the device (<Spec id="webauthn" sec="6.2.1" anchor="sctn-authenticator-attachment-modality" />).
+
+- **Platform authenticator**: built into the device and usually not removable. Example: a mechanism combined with the biometrics of a PC or smartphone.
+- **Roaming authenticator**: connected over USB, NFC, Bluetooth, or similar, and can be carried to other devices. Example: a USB security key.
+
+The same smartphone can appear as a platform authenticator to a browser running on that smartphone, and as a roaming authenticator to a PC connected over Bluetooth (same section).
+
+```mermaid
+flowchart LR
+    S["RP server<br/>(issues challenges, verifies responses)"]
+    subgraph Client["Client device"]
+        JS["JavaScript on the RP's page"]
+        BR["Browser<br/>(WebAuthn API)"]
+        PA["Platform authenticator"]
+    end
+    RA["Roaming authenticator<br/>(security key, another smartphone)"]
+
+    S <-->|"HTTPS (format is up to the app)"| JS
+    JS <-->|"navigator.credentials.create() / get()<br/>= WebAuthn (W3C)"| BR
+    BR <-->|"Device-internal mechanism"| PA
+    BR <-->|"USB / NFC / BLE / hybrid<br/>= CTAP (FIDO Alliance)"| RA
+```
+
+## How WebAuthn, CTAP, and FIDO2 relate
+
+Each of the two connections in the diagram has its own spec.
+
+| Spec | Defined by | What it defines |
+|---|---|---|
+| **WebAuthn** (Web Authentication, currently Level 3) | W3C | The API between the page's JavaScript and the browser (`navigator.credentials.create()` / `get()`), the format of the data the authenticator returns, and the verification steps the RP must perform |
+| **CTAP** (Client to Authenticator Protocol, currently 2.3) | FIDO Alliance | Communication between the browser (OS) and an external authenticator: USB, NFC, BLE, and the hybrid transport for connecting a smartphone |
+
+**FIDO2** is commonly used as the name for these two together. As for how the specs themselves put it, the CTAP spec describes itself as "part of the FIDO2 project" and related to the W3C WebAuthn spec (<Spec id="ctap" sec="1.1" anchor="relationship-to-other-specifications" />). According to the same section, an authenticator that implements CTAP2 is also called a "CTAP2 authenticator", a "FIDO2 authenticator", or a "WebAuthn authenticator".
+
+A developer building a web app deals directly with **WebAuthn only**. CTAP is implemented by browsers and operating systems and is almost never visible to the app. The data an RP receives in WebAuthn (authenticator data and COSE-format public keys) shares its format with CTAP, so the name CTAP appears often when you read the specs.
+
+<Aside type="note" title="Using a smartphone as a PC's authenticator (hybrid)">
+The flow where the PC browser shows a QR code and you scan it with your smartphone to log in is the **hybrid transport** of CTAP 2.3 (<Spec id="ctap" sec="11.5" anchor="sctn-hybrid" />). It uses Bluetooth to confirm that the smartphone is near the PC, while the data goes through a relay service or similar. The RP-side implementation is the same as for other authenticators.
+</Aside>
+
+## What is a passkey?
+
+WebAuthn Level 3 defines a **passkey as another name for a discoverable credential** (<Spec id="webauthn" anchor="passkey">WebAuthn §4 Passkey</Spec>). It is the same thing that used to be called a resident key.
+
+A discoverable credential is a credential that can be used even when the RP does not specify a credential ID (which key it wants to use). In summary, the spec's definition says:
+
+- It can be used even when the RP calls `navigator.credentials.get()` with an empty `allowCredentials`
+- So the RP **does not need to identify the user first** (the user can log in without typing a user name)
+- For this, the key information must be stored on the authenticator or the client side
+
+Its counterpart is the **server-side credential** (non-discoverable credential), which can be used only when the RP supplies the credential ID. It is fine to use this kind when, for example, you use a security key as the second factor of two-step verification.
+
+| | Passkey (discoverable credential) | Non-discoverable credential |
+|---|---|---|
+| Is a user name needed at login? | No (the authenticator lets the user pick an account) | Yes (the RP supplies that user's credential IDs) |
+| Where the key information is stored | Authenticator or client side | It need not be stored on the authenticator, for example when it is encrypted into the credential ID itself |
+| Setting at registration | `residentKey: "required"` (or `"preferred"`) | `residentKey: "discouraged"` |
+
+<Aside type="caution" title="A passkey is not necessarily a synced key">
+In the spec, a passkey is defined as a "discoverable credential", and whether it is synced is not part of the definition. A discoverable credential stored in a USB security key and synced nowhere is also a passkey.
+</Aside>
+
+### Synced passkeys and device-bound passkeys
+
+A mechanism that lets you **use the same passkey on multiple devices**, through a password manager or a platform account, is widely used. In the spec's terms, this is a **multi-device credential** (a backup-eligible credential). The spec's use-case section says that a multi-device credential is "commonly referred to as a synced passkey" (<Spec id="webauthn" sec="1.2.1" anchor="sctn-usecase-consumer-mdc" />). Conversely, a **single-device credential**, which cannot be backed up, is "commonly referred to as" a device-bound passkey (<Spec id="webauthn" sec="1.2.2" anchor="sctn-usecase-workforce-sdc" />).
+
+The RP can tell which one it is from the **BE** and **BS** flags in the data the authenticator returns (<Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" />).
+
+| BE (Backup Eligibility) | BS (Backup State) | Meaning |
+|---|---|---|
+| 0 | 0 | Single-device credential (device-bound) |
+| 0 | 1 | **A combination that is not allowed** |
+| 1 | 0 | Multi-device credential, not currently backed up |
+| 1 | 1 | Multi-device credential, currently backed up |
+
+- **BE** is decided by the authenticator when it creates the credential, and MUST NOT change afterward
+- **BS** is the current state and can change over time
+
+The spec RECOMMENDS that the RP store the latest values of these flags with the user account. It gives the following examples of how to use them (same section).
+
+- **When BE = 0**: if the user loses the device, they can no longer log in. The RP SHOULD provide a way to register other authenticators or to recover the account.
+- **When BS goes from 0 to 1**: the user is now safe even if they lose the device, so the RP MAY prompt them to delete their password.
+- **When BS goes from 1 to 0**: the credential is no longer backed up. The RP SHOULD guide the user to a procedure that checks other authentication factors, and SHOULD guide them to add another credential if they have none.
+
+<Aside type="note" title="Synced passkeys and assurance levels">
+With a synced passkey, the private key leaves the device and goes into the sync mechanism. NIST SP 800-63B-4 says that an authenticator that can be synced has an exportable private key, so it SHALL NOT be used at AAL3, the highest assurance level (<Spec id="nist-800-63b" sec="2.3.2" anchor="aal3req" />). It says that, if the conditions are met, such an authenticator can be used at AAL2. Where a high assurance level is required, such as in an internal system, you need to decide, for example, to accept only credentials with BE = 0 (such as security keys).
+</Aside>
+
+## UP and UV: "someone is there" vs. "it is the right person"
+
+The data the authenticator returns has two flags that describe the interaction with the user (<Spec id="webauthn" sec="6.1" anchor="sctn-authenticator-data" />).
+
+| Flag | Name | Meaning | Example |
+|---|---|---|---|
+| **UP** | User Present | A test of user presence was performed | Touching the security key, pressing a button |
+| **UV** | User Verified | User verification was performed | PIN, fingerprint, face recognition, device passcode |
+
+The difference is whether the check confirms only that **a human is there**, or also that **it is the owner of that authenticator**. The spec states explicitly that a test of user presence involves neither biometric recognition nor a shared secret such as a PIN, so it does not count as user verification (<Spec id="webauthn" anchor="test-of-user-presence">WebAuthn §4 Test of User Presence</Spec>).
+
+UV matters when you let users log in with a passkey alone (without a password). With UV, one action satisfies two factors: "you have the authenticator" (possession) and "you were confirmed by PIN or biometrics" (knowledge or inherence). Without UV, anyone who merely picks up the device can log in.
+
+The RP tells the client whether UV is needed with the `userVerification` option. The values are `required`, `preferred` (the default), and `discouraged` (<Spec id="webauthn" sec="5.8.6" anchor="enum-userVerificationRequirement" />). With `preferred`, a response without UV may come back. For an operation that needs UV, specify `required` and also check the UV flag on the server ([step 17 of authentication](../authentication/#steps-1519-validating-authenticator-data)).
+
+<GoCode file="learn/webauthn/authdata.go" region="flags" />
+
+## RP ID rules
+
+The **RP ID** is the domain name that sets the scope of a credential (<Spec id="webauthn" anchor="rp-id">WebAuthn §4 RP ID</Spec>).
+
+- The default is the effective domain (host name) of the calling page's origin
+- The caller can specify as the RP ID **either its own host name or a registrable domain suffix of it** (a parent domain)
+- It does not include a scheme or a port
+- The origin's scheme must be `https`. The only exception is `http` when the host is `localhost`
+- Ports are not restricted
+
+The spec's example: if the origin is `https://login.example.com:1337`, the RP ID can be `login.example.com` (the default) or `example.com`. It cannot be `m.login.example.com` (a child domain) or `com` (a public suffix).
+
+| Page origin | RP ID `example.com` | RP ID `login.example.com` |
+|---|---|---|
+| `https://example.com` | Allowed | Not allowed (a child domain cannot be specified) |
+| `https://login.example.com` | Allowed (parent domain) | Allowed |
+| `https://example.com.evil.test` | Not allowed | Not allowed |
+| `http://example.com` | Not allowed (not https) | Not allowed |
+
+According to the spec, this mechanism is modeled on how cookies behave. If you make the RP ID the parent domain (`example.com`), the credential can be used on `login.example.com` and on `shop.example.com`. This is convenient, but it also means that **if an attacker's script runs on any one subdomain, the credential can be used there too**. The spec says that, when validating an assertion, the RP SHOULD NOT accept subdomain origins by default, and that if it needs to accept them, it MUST NOT serve untrusted code from the allowed subdomains (<Spec id="webauthn" sec="13.4.8" anchor="sctn-code-injection" />).
+
+<Aside type="caution" title="You cannot change the RP ID later">
+A credential is bound to its RP ID, so if you move the domain or change the RP ID, the passkeys already registered stop working. Decide carefully up front which domain you will use. If you want to use the same credential on several different domains, there is also a mechanism called Related Origin Requests (<Spec id="webauthn" sec="5.11" anchor="sctn-related-origins" />).
+</Aside>
+
+## Common misconceptions
+
+| Misconception | Reality |
+|---|---|
+| Passkey = a synced key | In the spec, it means a discoverable credential. Some passkeys are not synced |
+| Biometric data is sent to the server | It is not. Biometric verification happens inside the authenticator, and the RP receives only the UV flag and a signature |
+| FIDO2 and WebAuthn are separate, competing standards | FIDO2 is commonly used as the name for WebAuthn (W3C) and CTAP (FIDO Alliance) taken together |
+| With WebAuthn, server-side verification is unnecessary | The RP MUST run the §7 verification steps itself (or through a library) |
+| If the signature verifies, you do not need to check the origin | Checking the origin is a MUST, to reject responses from fake sites and unexpected subdomains |
+
+## Summary
+
+- WebAuthn is a W3C API for logging in by signing with a per-site key pair. Only the public key is stored on the server
+- The key is bound to the RP ID (the domain), and the browser and authenticator enforce the scope, so it cannot be used on a fake site
+- FIDO2 = WebAuthn (page ↔ browser) + CTAP (browser ↔ external authenticator)
+- In the spec, a passkey is another name for a discoverable credential. The BE/BS flags tell you whether it is synced
+- UP means "someone is there", and UV means "it is the right person". If users log in with a passkey alone, check UV
+- Decide the RP ID carefully at the start. If you use a parent domain, every subdomain falls inside the scope of trust
+
+## What to read next
+
+- [Registration (creating a credential)](../registration/): the options for `navigator.credentials.create()` and every verification step the RP must perform
+- [Authentication (verifying an assertion)](../authentication/): verification at login, conditional mediation, and the signature counter
+- [Adding passkeys to a Go web app](../../../guides/client/passkey-go/): implementation steps with go-webauthn

@@ -4,7 +4,7 @@ description: パスワードとフィッシングの問題から出発して、W
 sidebar:
   order: 1
 specs: [webauthn, ctap, nist-800-63b]
-verified: 2026-12-04
+verified: 2026-12-06
 audience: both
 ---
 
@@ -66,7 +66,7 @@ sequenceDiagram
     Note over E,R: 仮に偽サイトが別の方法で署名を得ても、<br/>署名済みデータに origin = https://examp1e.com と<br/>rpIdHash = SHA-256("examp1e.com") が入っているので<br/>本物のサイトの検証で拒否される
 ```
 
-ユーザーが偽サイトに気づかなくても、ブラウザがドメインを見て鍵を出し分けるので、パスキーは偽サイトでは使えません。NIST SP 800-63B-4 は、WebAuthn を「検証者のドメイン名に基づいて認証器の秘密を選ぶ」ことでフィッシング耐性を実現する方式（verifier name binding）の例に挙げています（<Spec id="nist-800-63b" anchor="verifier-name-binding">NIST SP 800-63B-4 §3.2.5.2</Spec>）。
+ユーザーが偽サイトに気づかなくても、ブラウザがドメインを見て鍵を出し分けるので、パスキーは偽サイトでは使えません。NIST SP 800-63B-4 は、WebAuthn を「検証者の認証済みのドメイン名に基づいて認証器の秘密を選ぶ」ことでフィッシング耐性を実現する方式（verifier name binding）の例に挙げています（<Spec id="nist-800-63b" anchor="verifier-name-binding">NIST SP 800-63B-4 §3.2.5.2</Spec>）。
 
 <Aside type="note" title="RP も origin を確かめる">
 WebAuthn では、RP（サーバー）も署名済みデータに入っている origin を確かめなければなりません（MUST、<Spec id="webauthn" sec="13.4.9" anchor="sctn-validating-origin" />）。仕様はこれを、認証器がスコープの制限を正しく守らなかった場合に備える「追加の防御層」と位置づけています。詳しくは [登録](../registration/) と [認証](../authentication/) で扱います。
@@ -114,7 +114,7 @@ flowchart LR
 | **WebAuthn**（Web Authentication、現在は Level 3） | W3C | ページの JavaScript とブラウザの間の API（`navigator.credentials.create()` / `get()`）、認証器が返すデータの形式、RP がすべき検証手順 |
 | **CTAP**（Client to Authenticator Protocol、現在は 2.3） | FIDO Alliance | ブラウザ（OS）と外部の認証器の間の通信。USB・NFC・BLE と、スマートフォンをつなぐ hybrid トランスポート |
 
-**FIDO2** は、この 2 つを合わせたプロジェクトの名前です。CTAP の仕様は自らを「FIDO2 プロジェクトの一部で、W3C の WebAuthn 仕様と関連している」と説明しています（<Spec id="ctap" sec="1.1" anchor="relationship-to-other-specifications" />）。同じ節によると、CTAP2 を実装した認証器は「CTAP2 認証器」「FIDO2 認証器」「WebAuthn 認証器」とも呼ばれます。
+**FIDO2** は、この 2 つを合わせた呼び名として一般に使われています。仕様上の位置づけとしては、CTAP の仕様は自らを「FIDO2 プロジェクトの一部で、W3C の WebAuthn 仕様と関連している」と説明しています（<Spec id="ctap" sec="1.1" anchor="relationship-to-other-specifications" />）。同じ節によると、CTAP2 を実装した認証器は「CTAP2 認証器」「FIDO2 認証器」「WebAuthn 認証器」とも呼ばれます。
 
 Web アプリを作る開発者が直接触るのは **WebAuthn だけ**です。CTAP はブラウザや OS が実装するもので、アプリから見えることはほぼありません。WebAuthn の世界で RP が受け取るデータ（authenticator data や COSE 形式の公開鍵）は CTAP と共通の形式なので、仕様を読むと CTAP の名前がよく出てきます。
 

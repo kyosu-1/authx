@@ -1,0 +1,300 @@
+---
+title: Authentication (Verifying an Assertion)
+description: Explains the verification an RP must perform when a user logs in with a passkey (the 25 steps of WebAuthn Level 3 §7.2), together with login without a user name, the user handle, conditional mediation (passkeys in autofill), the signature counter, and how to handle the BE/BS flags.
+sidebar:
+  order: 3
+specs: [webauthn]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+**Authentication** (the authentication ceremony) is the procedure in which the private key of a registered credential signs a challenge, and the RP verifies the signature with the stored public key. Verifying just the signature is easy, but WebAuthn Level 3 defines 25 steps in §7.2 (<Spec id="webauthn" sec="7.2" anchor="sctn-verifying-assertion" />), and many of them exist to recognize "a response whose signature is valid but which must not be accepted".
+
+<Aside type="tip" title="What you will learn">
+- How to identify the user in a login that does not ask for a user name (a discoverable credential)
+- The 25 verification steps of §7.2 and what each one prevents
+- How conditional mediation works, which offers passkeys in the user name field's autofill
+- How to interpret the signature counter correctly (authenticators that stay at 0, and what to do when it does not increase)
+- Updating the BE/BS flags and uvInitialized
+</Aside>
+
+[Registration (Creating a Credential)](../registration/) explains the registration steps.
+
+## The overall flow
+
+There are two main ways to start a login with a passkey.
+
+- **Without a user name** (using a discoverable credential): call `get()` with an empty `allowCredentials`. The user picks from the list of accounts the authenticator shows.
+- **With a user name**: first identify the account by user name or similar, then call `get()` with that account's credential IDs listed in `allowCredentials`.
+
+The following diagram shows the flow for a login without a user name, where the passkey appears in the autofill suggestions of the user name field (conditional mediation).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Browser
+    participant A as Authenticator
+    participant S as RP server
+
+    B->>S: Opens the login page / starts the login
+    Note over S: Generates a challenge and stores it in the session
+    S-->>B: PublicKeyCredentialRequestOptions<br/>(allowCredentials is empty)
+    B->>B: navigator.credentials.get({ mediation: "conditional", publicKey })
+    Note over B: Shows nothing yet
+    U->>B: Clicks the user name field
+    B-->>U: Shows the passkey in the autofill suggestions
+    U->>B: Picks the passkey
+    B->>A: Asks for a signature (RP ID, SHA-256(clientDataJSON))
+    A->>U: User verification (fingerprint, PIN, etc.)
+    U->>A: Approves
+    A-->>B: authenticatorData, signature, userHandle
+    B->>S: clientDataJSON + authenticatorData + signature + userHandle
+    Note over S: Looks up the account by userHandle and<br/>verifies with the §7.2 steps
+    S-->>B: Login complete (session cookie)
+```
+
+## Options
+
+The options passed to `navigator.credentials.get()` (`PublicKeyCredentialRequestOptions`, <Spec id="webauthn" sec="5.5" anchor="dictionary-assertion-options" />) are simpler than for registration.
+
+```json
+{
+  "publicKey": {
+    "challenge": "ZyfbQZeZCz7AF2P18mqVUU7TOD_JHwLlzqbmNSyLbZo",
+    "rpId": "example.com",
+    "allowCredentials": [],
+    "userVerification": "preferred",
+    "timeout": 600000
+  },
+  "mediation": "conditional"
+}
+```
+
+| Member | Meaning | What the spec requires |
+|---|---|---|
+| `challenge` | A random value the authenticator includes in its signature | A required member. As with registration, the server generates and stores a random value (<Spec id="webauthn" sec="13.4.3" anchor="sctn-cryptographic-challenges" />) |
+| `rpId` | The RP ID | The client MUST check that the RP's origin matches the scope of this RP ID. The authenticator MUST check that it exactly matches the credential's RP ID |
+| `allowCredentials` | The list of credentials that may be used | If the user is already identified, the RP SHOULD list that account's credentials (normally all of them). If not, it MAY leave the list empty, in which case only discoverable credentials are used |
+| `userVerification` | Whether to require user verification | The default is `preferred` |
+| `timeout` | How long to wait (milliseconds) | A hint. The recommended range in §15.1 is 300000 to 600000 (5 to 10 minutes) (<Spec id="webauthn" sec="15.1" anchor="sctn-timeout-recommended-range" />) |
+
+## What is in the response
+
+The `response` that `get()` returns (an `AuthenticatorAssertionResponse`) contains the following.
+
+| Name | Content |
+|---|---|
+| `clientDataJSON` | JSON built by the browser. `type` is `"webauthn.get"` |
+| `authenticatorData` | Authenticator data. Unlike registration, the AT flag MUST NOT be set (<Spec id="webauthn" sec="6.1" anchor="sctn-authenticator-data" />), and it contains no public key |
+| `signature` | A signature over `authenticatorData` concatenated with `SHA-256(clientDataJSON)` |
+| `userHandle` | The `user.id` from registration. If `allowCredentials` is empty, the authenticator MUST return it. If it is not empty, the authenticator may not return it (<Spec id="webauthn" sec="5.2.2" anchor="iface-authenticatorassertionresponse" />) |
+
+The hash of `clientDataJSON` is part of what is signed, so changing the origin or challenge breaks the signature. `authenticatorData` is also signed, so you cannot tamper with it, for example by setting the UV flag afterward.
+
+## The RP's verification steps (§7.2)
+
+We go through the steps of <Spec id="webauthn" sec="7.2" anchor="sctn-verifying-assertion" /> in groups.
+
+### Steps 1–4: The call in the browser
+
+| Step | Content |
+|---|---|
+| 1 | Build `options` |
+| 2 | Call `navigator.credentials.get(options)` |
+| 3 | Abort if `response` is not an `AuthenticatorAssertionResponse` |
+| 4 | Get the extension results with `getClientExtensionResults()` |
+
+### Steps 5–6: Identifying the credential and the user
+
+| Step | What to check |
+|---|---|
+| 5 | If `allowCredentials` is not empty, the credential that was used is in it |
+| 6 | Identify the user being authenticated and get the credential record (two cases below) |
+
+Step 6 splits on whether you identified the user before the ceremony.
+
+| Case | What to check |
+|---|---|
+| **Already identified** (user name entry, a cookie, etc.) | That account has a record whose `id` equals `credential.rawId`. If `userHandle` was returned, it equals the account's user handle |
+| **Not identified** (login without a user name) | `userHandle` **was returned**. The account that `userHandle` points to has a record whose `id` equals `credential.rawId` |
+
+What matters here is to **always check that "this credential belongs to this account"**. If you look up the record by credential ID alone, verify the signature, and then log the user in as a different account that `userHandle` points to, someone can log in to another person's account with their own passkey.
+
+<GoCode file="learn/webauthn/assertion.go" region="assertion-options" />
+
+### Steps 7–14: Verifying clientDataJSON
+
+These are the same as steps 5 to 11 of registration, except that `type` is `"webauthn.get"`.
+
+| Step | What to check |
+|---|---|
+| 7–9 | Extract `clientDataJSON`, decode it as UTF-8, and parse it as JSON |
+| 10 | `type` is `"webauthn.get"` |
+| 11 | `challenge` matches the base64url of the challenge issued for this ceremony |
+| 12 | `origin` is an origin the RP expects (<Spec id="webauthn" sec="13.4.9" anchor="sctn-validating-origin" />) |
+| 13 | If `crossOrigin` is `true`, the RP expects to be used inside a cross-origin iframe |
+| 14 | If `topOrigin` is present, the RP expects to be used inside an iframe, and the parent page's origin is as expected |
+
+### Steps 15–19: Validating authenticator data
+
+| Step | What to check | Note |
+|---|---|---|
+| 15 | `rpIdHash` matches the SHA-256 of the expected RP ID | There is special handling if you use the FIDO AppID extension |
+| 16 | The UP flag is set | Unlike registration, there is no exception even for conditional mediation |
+| 17 | If you required user verification, the UV flag is set | See below |
+| 18 | If BE is 0, BS is also 0 | A combination that is not allowed |
+| 19 | If you use the backup state in your policy: (19.1) if the record's `backupEligible` is true, BE is set, (19.2) if false, BE is not set, (19.3) apply the RP's policy | BE is fixed at creation and does not change, so a change is suspicious |
+
+On step 17, the spec says "User verification SHOULD be required if, and only if," `userVerification` is set to `required`. If it is not required, ignore the value of the UV flag. Starting with `preferred` and then rejecting on the server when there is no UV does not match what the spec intends. For an operation that needs UV, specify `required` in the options.
+
+### Steps 20–21: Verifying the signature
+
+| Step | Content |
+|---|---|
+| 20 | Compute the SHA-256 of `clientDataJSON` |
+| 21 | With the record's `publicKey`, verify `signature` over `authenticatorData || hash` |
+
+The signature format is determined by the algorithm. An ECDSA signature (ES256 and others) is an ASN.1 DER-encoded value, not a simple concatenation of r and s (<Spec id="webauthn" sec="6.5.5" anchor="sctn-signature-attestation-types" />).
+
+<GoCode file="learn/webauthn/cose.go" region="verify-signature" />
+
+### Step 22: Signature counter
+
+| Step | Content |
+|---|---|
+| 22 | If either `authData.signCount` or the record's `signCount` is nonzero, compare them. If the new value is greater, that is normal. **If it is less than or equal, this is "a signal, but not proof, that the authenticator may be cloned".** Whether to update the record or fail the authentication is up to the RP |
+
+"Signature counter" below explains this in more detail.
+
+### Steps 23–25: Processing extensions and updating the record
+
+| Step | Content |
+|---|---|
+| 23 | Process the extension outputs. You MUST be prepared for outputs you did not request, and for missing outputs |
+| 24 | Update the record with the new values: (24.1) `signCount` to the new value, (24.2) `backupState` to the current BS, (24.3) if `uvInitialized` is false, to the value of the UV flag. The change in 24.3 SHOULD be authorized by an additional authentication factor equivalent to UV, and if it is not authorized, skip this step. If the RP does additional security checks, it SHOULD delay these updates until those checks succeed |
+| 25 | If everything succeeded, complete the login |
+
+This is the verification function from the learning implementation. The step numbers in the comments are the spec's numbers.
+
+<GoCode file="learn/webauthn/assertion.go" region="verify-assertion" />
+
+## The user handle and discoverable credentials
+
+In a login without a user name, the RP learns "who is trying to log in" only from the `userHandle` in the response. This is the value you passed as `user.id` at registration.
+
+- The `userHandle` is stored on the authenticator, and it may be revealed before user verification. That is why you must make it a **random value that contains no personal information** at registration (<Spec id="webauthn" sec="14.6.1" anchor="sctn-user-handle-privacy" />)
+- Do not trust the `userHandle` in the response. Check **that the account holds the credential with that `rawId`** (step 6)
+
+Discoverable credentials also have a privacy advantage. If you return `allowCredentials` (a list of credential IDs) from a user name, you show the user's credential IDs to a third party before authentication. The number and length of credential IDs can be a clue for linking a user across other sites. As one countermeasure, the spec lists using discoverable credentials so that `allowCredentials` itself is not needed (<Spec id="webauthn" sec="14.6.3" anchor="sctn-credential-id-privacy-leak" />).
+
+If you use the approach where the user types a user name, one listed countermeasure is to **not return an error for a user name that does not exist**, and to continue the ceremony with plausible fake values. Otherwise, the information that "this user name is registered" leaks (<Spec id="webauthn" sec="14.6.2" anchor="sctn-username-enumeration" />).
+
+## Conditional mediation (passkeys in autofill)
+
+If you call `get()` with `mediation: "conditional"`, the browser does not show a dialog right away. It shows the passkey as an **autofill suggestion in the user name field**. The spec explains that by specifying conditional, the RP indicates that "a prominent modal UI should not be shown unless credentials are discovered" (<Spec id="webauthn" sec="5.1.4" anchor="sctn-getAssertion" />).
+
+The passkey appears in the same place as password autofill, so users do not have to look for a "Log in with a passkey" button. It is also easy to use during a migration from passwords.
+
+The conditions for using it, and the behavior defined by the spec, are as follows.
+
+1. **Check for support**: the RP SHOULD first check whether `conditionalGet` is supported, with `PublicKeyCredential.isConditionalMediationAvailable()` or `getClientCapabilities()`. This prevents a user-visible error in browsers that do not support it (<Spec id="webauthn" sec="5.1.4" anchor="sctn-getAssertion" />)
+2. **Add the `webauthn` token to the input field**: add `webauthn` at the end of the `autocomplete` attribute. Example: `autocomplete="username webauthn"` (<Spec id="webauthn" sec="5.1.4.1" anchor="sctn-discover-from-external-source" />)
+3. **Only discoverable credentials are used**: with conditional, the client moves `allowCredentials` into an internal filter and leaves `allowCredentials` itself empty. So non-discoverable credentials are not used (same section)
+4. **It does not time out**: with conditional, the client's wait time is set to infinity. The user can interact with the input field at any time while the page is open (same section)
+
+```html
+<input name="username" autocomplete="username webauthn">
+```
+
+<Aside type="caution" title="The browser keeps waiting, but the server's challenge expires">
+A conditional request does not time out, but the challenge stored on the server has an expiration. §13.4.3 says its validity SHOULD be about the upper bound of the recommended timeout. If the page stays open for a long time, the challenge may already have expired when the user picks a passkey. If verification fails, restart the conditional request with a new challenge. Also, before you call a normal `get()` (for example from a "Log in with a passkey" button), abort the pending conditional request with an `AbortController`.
+</Aside>
+
+Registration also has **conditional create**, which creates a passkey automatically, for example right after a password login. You check support with `conditionalCreate` in `getClientCapabilities()` (<Spec id="webauthn" sec="5.1.3" anchor="sctn-createCredential" />). In this case the UP flag may not be set, so registration verification step 15 has an exception.
+
+## Signature counter
+
+The **signature counter** is a number the authenticator increases on every signature, and it is carried in `signCount` of the authenticator data (<Spec id="webauthn" sec="6.1.1" anchor="sctn-sign-counter" />). Its purpose is to help the RP detect a **cloned authenticator** (one whose private key was copied).
+
+- An authenticator SHOULD implement the counter, but one that does not always sets `signCount` to 0
+- The RP stores the previous value and compares it with the new one
+- If **either one is nonzero** and the new value is **less than or equal to** the stored value, there may be a cloned authenticator. But it could also be an authenticator malfunction, or the RP processing responses in a different order than they were generated (a race condition)
+- Even if you detect a mismatch, you cannot tell whether this operation came from a clone or the genuine authenticator. How to handle it is up to the RP, based on its risk tolerance and so on
+
+| Stored | New value | Decision |
+|---|---|---|
+| 0 | 0 | Do not compare (an authenticator without counter support). Normal |
+| 5 | 6 | Normal. Store 6 |
+| 5 | 5 | Did not increase. A sign of cloning |
+| 5 | 3 | Decreased. A sign of cloning |
+| 0 | 7 | Normal (it increased from 0) |
+
+For synced passkeys, it is hard to keep a single counter consistent across multiple devices, so many implementations always keep the counter at 0. In that case no comparison happens at all, as in the first row of the table, so **the counter does not help detect clones**. Also, a synced passkey is by its nature a credential that is used on multiple devices. Do not rely too heavily on the counter. Combine it with the BE/BS flags and other risk signals when you decide.
+
+<GoCode file="learn/webauthn/ceremony_test.go" region="counter-test" />
+
+<Aside type="note" title="What to do when the counter does not increase">
+The spec leaves it to the RP whether to fail the login and whether to update the record's counter (step 22). By default, this site's learning implementation only reports it with `CounterRegressed`, and lets you reject as an option. The example in the [Go guide](../../../guides/client/passkey-go/) takes the approach of rejecting the login and asking the user to use another passkey or account recovery.
+</Aside>
+
+## Handling the BE/BS flags
+
+At every authentication, check BE (Backup Eligibility) and BS (Backup State) and store them again.
+
+| When | What to do | Basis |
+|---|---|---|
+| Every time | Reject if BE=0 and BS=1 | Step 18 |
+| Every time | Reject if BE differs from the record's value | Steps 19.1–19.2 (BE is fixed at creation and MUST NOT change) |
+| Every time | Update the record's `backupState` with the current BS | Step 24.2 |
+| BS goes 0 → 1 | MAY prompt the user to delete their password | <Spec id="webauthn" sec="6.1.3" anchor="sctn-credential-backup" /> |
+| BS goes 1 → 0 | SHOULD guide the user to a check of other authentication factors, and SHOULD guide them to add a credential if they have no other | Same as above |
+| The user has only BE = 0 credentials | SHOULD provide a way to register other authenticators or to recover the account | Same as above |
+
+Note that step 19 is, in the spec, a step for "when you use the backup state in your policy". The learning implementation always checks it, since it stores BE anyway.
+
+## uvInitialized
+
+`uvInitialized` in the credential record shows whether "user verification has ever been performed with this credential". It is initialized from the UV flag at registration (§7.1 step 27), and updated from false to true when UV is set during authentication (§7.2 step 24.3).
+
+This update SHOULD be **authorized by an additional authentication factor** equivalent to UV. It is an operation that upgrades a credential registered without UV to a "credential with user verification", so the rule prevents an attacker from upgrading it on their own. If it is not authorized, skip the update.
+
+## Attacks and defenses
+
+| Attack | What happens | Steps that prevent it |
+|---|---|---|
+| Phishing | A response obtained on a fake site is relayed to the real one | Steps 12 (origin) and 15 (rpIdHash) |
+| Replay | A previous login response is sent again | Step 11 (challenge), and discarding the challenge after one use |
+| Impersonating another account | Your own passkey's response is sent with someone else's `userHandle` | Step 6 (does the account hold that credential?) |
+| Flag tampering | Setting UV afterward | Step 21 (authenticatorData is signed) |
+| Cloned authenticator | Logging in with a copied private key | Step 22 (detects only signs) |
+| User name enumeration | Probing for user names that exist | Use discoverable credentials, or continue with fake values (§14.6.2) |
+
+## Common mistakes
+
+| Mistake | What to do instead |
+|---|---|
+| Look up the record by credential ID and, if the signature is valid, log in as the account in `userHandle` | Check that the account in `userHandle` holds that credential (step 6) |
+| Treat a signature counter that stays at 0 as an error | If both are 0, do not compare (§6.1.1) |
+| Lock the account immediately when the counter does not increase | It is a sign, not proof. Decide how to handle it by the RP's risk judgment |
+| Forget to store `signCount` and `backupState` after authentication | Update and store them in step 24 |
+| Start with `userVerification: "preferred"` and reject when there is no UV | If UV is required, specify `required` (step 17) |
+| Call another `get()` from a button without aborting the conditional request | Abort it with an `AbortController` first |
+
+## Summary
+
+- The core of §7.2 is the match between user and credential (step 6), clientDataJSON (type, challenge, origin), rpIdHash, UP/UV, BE, the signature, and the counter
+- In a login without a user name, look up the account by `userHandle`, and check that the account holds the credential
+- For conditional mediation, check for support and use an input field with `autocomplete="username webauthn"`. The browser keeps waiting, so be prepared for the challenge to expire
+- For the signature counter: "if both are 0, do not compare" and "if it does not increase, it is a sign". It is often of no use with synced passkeys
+- At every authentication, update signCount and backupState (and uvInitialized, if authorized)
+
+## What to read next
+
+- [Adding passkeys to a Go web app](../../../guides/client/passkey-go/): the login handling with go-webauthn and the conditional UI implementation
+- [Registration (Creating a Credential)](../registration/): what to store in the credential record
+- [How WebAuthn, Passkeys, and FIDO2 Relate](../overview/): the basics of passkeys, BE/BS, and UP/UV
