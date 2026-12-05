@@ -1,0 +1,255 @@
+---
+title: Authorization code flow + PKCE
+description: Walk through the most important OAuth 2.0 flow one request at a time, with the spec behind each step, and learn from attack scenarios what PKCE protects against.
+sidebar:
+  order: 2
+specs: [rfc6749, rfc7636, rfc9700, rfc9207, oauth-2.1]
+verified: 2026-12-06
+audience: both
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+The **authorization code flow** (Authorization Code Grant) receives an "authorization code" from the authorization server through the user's browser and exchanges it for an access token. **PKCE** (Proof Key for Code Exchange, pronounced "pixy") makes sure that a stolen authorization code is useless.
+
+In current OAuth, you are expected to **use the two together**. <Spec id="rfc9700" sec="2.1.1" /> requires PKCE for public clients (MUST) and says it is RECOMMENDED for confidential clients. The draft <Spec id="oauth-2.1" /> is heading toward making PKCE required for the authorization code flow in general.
+
+<Aside type="tip" title="What you will learn">
+- What goes into each request of the authorization code flow, and why
+- How the attacks PKCE prevents (authorization code interception and injection) actually work
+- How `state`, PKCE, and `iss` differ in purpose
+- Common implementation mistakes
+</Aside>
+
+## The cast
+
+| Name | Name in the spec | Example in this article |
+|---|---|---|
+| User | Resource Owner | A person with an account on a photo-sharing service |
+| Browser | User-Agent | The browser the user is using |
+| Client | Client | A web app that prints photos (`client.example`) |
+| Authorization server | Authorization Server | The photo-sharing service's login and consent screens (`as.example`) |
+| Resource server | Resource Server | The photo-sharing service's API |
+
+The client's goal is to get an access token for calling the photo API **without ever holding the user's password**.
+
+## The overall flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant B as Browser
+    participant C as Client<br/>(client.example)
+    participant AS as Authorization server<br/>(as.example)
+
+    U->>B: Click "Import photos"
+    B->>C: GET /login
+    Note over C: Generate state and code_verifier,<br/>store them in this browser's session
+    C-->>B: 302 to the authorization endpoint<br/>(with state and code_challenge)
+    B->>AS: GET /authorize?response_type=code&...
+    AS->>U: Login and consent screens
+    U->>AS: Log in and "Allow"
+    AS-->>B: 302 to redirect_uri<br/>(code, state, iss)
+    B->>C: GET /callback?code=...&state=...&iss=...
+    Note over C: Verify iss and state
+    C->>AS: POST /token<br/>(code, code_verifier, client authentication)
+    Note over AS: Recompute the challenge from<br/>code_verifier and compare
+    AS-->>C: Access token (and refresh token)
+```
+
+The key point is that **the authorization code passes through the browser, but the tokens do not**. The code passes through places where it can leak: the address bar, history, referrers, and so on. That is why the code is built to be short-lived, single-use, and useless on its own. The exchange for tokens happens over a direct connection between the client and the authorization server.
+
+## Step by step
+
+### 1. The client creates state and code_verifier
+
+Before sending the authorization request, the client creates two values **used only for this login attempt** and stores them bound to the browser session that started the login.
+
+- `code_verifier`: PKCE's secret value. It is built from a cryptographically random source (<Spec id="rfc7636" sec="4.1" />).
+- `state`: a value that confirms the callback continues a login started in this browser.
+
+<GoCode file="learn/oauth/pkce.go" region="verifier" />
+
+<Spec id="rfc7636" sec="4.1" /> defines `code_verifier` as 43 to 128 characters from the unreserved set (`A-Z a-z 0-9 - . _ ~`), and recommends a 43-character value made by base64url-encoding 32 random octets.
+
+Next, base64url-encode the SHA-256 hash of the `code_verifier` to get the `code_challenge` (<Spec id="rfc7636" sec="4.2" />).
+
+<GoCode file="learn/oauth/pkce.go" region="challenge" />
+
+<Aside type="caution" title="Don't use plain">
+Besides `S256`, PKCE has a `plain` method (`code_challenge = code_verifier`). With `plain`, an attacker who sees the authorization request learns the `code_verifier` directly. <Spec id="rfc9700" sec="2.1.1" /> says you SHOULD use a method that does not reveal the verifier from the authorization request, and today only `S256` satisfies that.
+</Aside>
+
+You can check your implementation against the values in the spec. In the example in <Spec id="rfc7636" sec="B" />, when `code_verifier` is `dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk`, `code_challenge` is `E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM`. This site's learning implementation uses these values in its tests.
+
+### 2. The authorization request
+
+The client redirects the browser to the authorization endpoint.
+
+```http
+GET /authorize?response_type=code
+  &client_id=photo-printer
+  &redirect_uri=https%3A%2F%2Fclient.example%2Fcallback
+  &scope=photos.read
+  &state=k3Jx...(random)
+  &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+  &code_challenge_method=S256 HTTP/1.1
+Host: as.example
+```
+
+| Parameter | Meaning | Reference |
+|---|---|---|
+| `response_type=code` | Use the authorization code flow | <Spec id="rfc6749" sec="4.1.1" /> |
+| `client_id` | Which client is making the request | <Spec id="rfc6749" sec="4.1.1" /> |
+| `redirect_uri` | Where to return the code. Compared by **exact match** against the registered value | <Spec id="rfc6749" sec="4.1.1" />, <Spec id="rfc9700" sec="2.1" /> |
+| `scope` | The permissions requested, separated by spaces | <Spec id="rfc6749" sec="3.3" /> |
+| `state` | CSRF protection and binding to the browser | <Spec id="rfc6749" sec="4.1.1" />, <Spec id="rfc9700" sec="4.7.1" /> |
+| `code_challenge` | The PKCE challenge | <Spec id="rfc7636" sec="4.3" /> |
+| `code_challenge_method=S256` | How the challenge is computed. **If omitted, it is treated as `plain`** | <Spec id="rfc7636" sec="4.3" /> |
+
+<GoCode file="learn/oauth/client.go" region="auth-url" />
+
+The `code_verifier` itself is **not sent here**. At this point the authorization server receives only the hash, and remembers it together with the authorization code (<Spec id="rfc7636" sec="4.4" />).
+
+### 3. User authentication and consent
+
+The authorization server logs the user in and shows a consent screen such as "photo-printer wants to read your photos." **Only the authorization server receives the user's password**; the client never touches it. This is the main reason to use OAuth at all.
+
+### 4. The authorization response (callback)
+
+When the user allows the request, the authorization server sends the browser back to `redirect_uri`.
+
+```http
+HTTP/1.1 302 Found
+Location: https://client.example/callback?code=SplxlOBeZQQYbYS6WxSbIA
+  &state=k3Jx...
+  &iss=https%3A%2F%2Fas.example
+```
+
+<Spec id="rfc6749" sec="4.1.2" /> requires the authorization code to be **short-lived** (a maximum of 10 minutes is RECOMMENDED) and **usable only once**. If a code is used a second time, the authorization server MUST deny the request, and SHOULD, where possible, revoke the tokens it already issued based on that code.
+
+The client verifies the callback in this order.
+
+<GoCode file="learn/oauth/client.go" region="callback" />
+
+<Steps>
+
+1. **Verify `iss`** (<Spec id="rfc9207" sec="2.4" />). A client that talks to several authorization servers is open to a "mix-up attack," in which the client is tricked into confusing which authorization server a response came from, and sends an authorization code issued by the genuine authorization server to the attacker's authorization server. <Spec id="rfc9700" sec="2.1" /> requires a countermeasure in that case, and says clients SHOULD use the `iss` parameter. If you know the authorization server returns `iss`, also reject responses that lack it.
+
+2. **Verify `state`**. If it doesn't match the stored value, this is not the continuation of a login started in this browser. This prevents CSRF, in which an attacker gets a victim to follow a link carrying an authorization code for the attacker's own account (so the victim ends up logged in as the attacker).
+
+3. **Handle error responses**. If the user denies the request, you get something like `error=access_denied` (<Spec id="rfc6749" sec="4.1.2.1" />). <Spec id="rfc9207" sec="2.4" /> warns that even an error response may not have come from the genuine authorization server.
+
+4. **Extract the authorization code**.
+
+</Steps>
+
+### 5. The token request
+
+The client POSTs the authorization code and the `code_verifier` **directly** to the authorization server's token endpoint.
+
+```http
+POST /token HTTP/1.1
+Host: as.example
+Authorization: Basic cGhvdG8tcHJpbnRlcjpzM2NyZXQ=
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=authorization_code
+&code=SplxlOBeZQQYbYS6WxSbIA
+&redirect_uri=https%3A%2F%2Fclient.example%2Fcallback
+&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk
+```
+
+<GoCode file="learn/oauth/client.go" region="exchange" />
+
+- If you included `redirect_uri` in the authorization request, you must send the **same value** here (<Spec id="rfc6749" sec="4.1.3" />).
+- A confidential client (a server-side app that can keep a secret safely) authenticates itself. With `client_secret_basic`, you must **form-urlencode the client_id and the secret separately** before putting them into Basic authentication (<Spec id="rfc6749" sec="2.3.1" />). This is a common cause of authentication failures with secrets that contain special characters.
+- A public client (an app that can't keep a secret, such as an SPA or native app) includes `client_id` in the form body.
+
+### 6. Verification by the authorization server, and token issuance
+
+The authorization server computes the challenge from the received `code_verifier` the same way and compares it with the `code_challenge` it stored at the authorization request (<Spec id="rfc7636" sec="4.6" />). If they don't match, it returns an `invalid_grant` error.
+
+<GoCode file="learn/oauth/pkce.go" region="server-verify" title="Verification on the authorization server (learn/oauth/pkce.go)" />
+
+On success, the tokens come back as JSON (<Spec id="rfc6749" sec="5.1" />). A response that contains tokens carries `Cache-Control: no-store`.
+
+```json
+{
+  "access_token": "2YotnFZFEjr1zCsicMWpAA",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "refresh_token": "tGzv3JOkF0XG5Qx2TlKWIA"
+}
+```
+
+## What does PKCE protect against?
+
+The authorization code passes through the browser, so you can't reduce the chance of a leak to zero. It can leak through logs, referrers, malicious browser extensions, hijacked custom URL schemes in native apps, and so on. PKCE creates a situation where "a leaked authorization code alone is worthless."
+
+### Attack 1: authorization code interception
+
+An attacker steals an authorization code and sends it to the token endpoint themselves. If the legitimate client uses PKCE, the attacker can't exchange it because they don't know the `code_verifier`. The `code_verifier` exists only inside the client, and it goes onto the network just once, in the token request.
+
+### Attack 2: authorization code injection
+
+With a confidential client, an attacker who tries to exchange a stolen code themselves fails because they don't have the client secret. So the attacker instead **feeds the stolen code into the legitimate client's callback from the attacker's own browser** (<Spec id="rfc9700" sec="4.5" />). The client attaches its own secret and performs the exchange, so the attacker ends up **logged in to the client as the victim's account**.
+
+```mermaid
+sequenceDiagram
+    actor A as Attacker's browser
+    participant C as Client
+    participant AS as Authorization server
+
+    Note over A: Holds the victim's authorization<br/>code code_V
+    A->>C: GET /login (the attacker starts a login)
+    C-->>A: Store state_A and code_verifier_A in the session
+    A->>C: GET /callback?code=code_V&state=state_A
+    C->>AS: POST /token (code_V, code_verifier_A)
+    AS-->>C: ❌ invalid_grant<br/>code_V is bound to the victim's challenge
+```
+
+With PKCE, an authorization code can be used only together with the **`code_verifier` in the session of the browser that requested it**. The verifier from the attacker's session can't redeem the victim's code. The tests in the learning implementation reproduce this scenario.
+
+<GoCode file="learn/oauth/client_test.go" region="injection-test" />
+
+<Aside type="note" title="state does not stop injection attacks">
+In the diagram above, the attacker started the login **themselves**, so `state_A` matches the attacker's session correctly. `state` stops CSRF that pushes the attacker's code into the victim's browser, but not an injection attack in the opposite direction. That is why <Spec id="rfc9700" sec="2.1.1" /> says PKCE is RECOMMENDED even for confidential clients.
+</Aside>
+
+## How state, PKCE, and iss differ
+
+All three compare a random value, so people often confuse them, but each protects something different.
+
+| Mechanism | Where it is checked | Mainly prevents | Required? |
+|---|---|---|---|
+| `state` | Client (at the callback) | CSRF (getting a victim to follow the attacker's code) | Required if you can't confirm PKCE support and don't use OpenID Connect's `nonce` either (<Spec id="rfc9700" sec="2.1" />) |
+| PKCE | Authorization server (at token exchange) | Authorization code interception and injection. Also prevents CSRF | Required for public clients, RECOMMENDED for confidential clients |
+| `iss` | Client (at the callback) | Mix-up attacks | A countermeasure is required if you work with several authorization servers |
+
+According to <Spec id="rfc9700" sec="2.1" />, a client that has confirmed the authorization server supports PKCE MAY rely on PKCE for CSRF protection. Using `state` as well does no harm, though. This site's example implementation uses both, as a way to confirm the binding to the session.
+
+## Common mistakes
+
+- **Not generating a new `code_verifier` for each login attempt.** A fixed or per-user value defeats the purpose of PKCE. <Spec id="rfc9700" sec="2.1.1" /> requires the PKCE values to be specific to the transaction.
+- **Leaving `code_verifier` or `state` in browser URLs or logs.** Keep them in a server-side session (or in the app's memory for a native app).
+- **Forgetting `code_challenge_method`.** When omitted, it is treated as `plain`.
+- **Validating the callback with "if there's a code, it's fine."** Verify `state` (and `iss`) first.
+- **On the authorization server, accepting a token request with a `code_verifier` for a flow that started without PKCE.** This enables a "PKCE downgrade attack" (<Spec id="rfc9700" sec="4.8" />).
+
+## Summary
+
+- The authorization code flow receives a code through the browser and exchanges it for tokens over server-to-server communication.
+- PKCE binds the authorization code to the particular transaction of the client that requested it. It prevents both interception and injection of a leaked code.
+- The client uses `S256`, generates a `code_verifier` for every login attempt, and keeps it on the server side.
+- At the callback, check in this order: `iss`, `state`, errors, and then the code.
+
+## Read next
+
+- Steps for building this into a Go web app: [Add the authorization code flow + PKCE to a Go web app](../../../guides/client/oauth-webapp-go/)
+- Handling the tokens you receive: [Access tokens and refresh tokens](../tokens/)
+- A list of attacks and countermeasures: [Security BCP (RFC 9700) and OAuth 2.1](../security-bcp/)
+- The whole learning implementation: [`learn/oauth`](https://github.com/kyosu-1/authx/tree/main/learn/oauth)

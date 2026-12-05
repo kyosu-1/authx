@@ -1,0 +1,227 @@
+---
+title: OAuth 2.0 overview
+description: What problem OAuth 2.0 solves, how roles, grants, endpoints, tokens, and scopes fit together, and which flows to use and avoid as of 2026, with the spec references behind each point.
+sidebar:
+  order: 1
+specs: [rfc6749, rfc6750, rfc9700, rfc8252, rfc10017, rfc8628, rfc10027, rfc8414, rfc7009, rfc7662, rfc8707, rfc9728, oauth-2.1, oauth-2.1-17, oidc-core]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+
+**OAuth 2.0** lets an app (the client) call an API that holds a user's data **without ever handling the user's password**. It turns the user's permission into a limited key called an "access token" and hands that key to the app (<Spec id="rfc6749" sec="1" />).
+
+You see it in "Sign in with Google" screens, but OAuth 2.0 itself is **not a login (authentication) mechanism**. Keep this distinction in mind from the start and the rest of the articles will be easier to read.
+
+<Aside type="tip" title="What you will learn">
+- The problem OAuth solves, and its four roles
+- The kinds of grants (ways to get a token), and which to use and which to avoid today
+- How endpoints, tokens, and scopes relate
+- What "OAuth is not authentication" means
+- A map of the specs as of 2026 (RFC 6749, RFC 9700, OAuth 2.1, and more)
+</Aside>
+
+## What problem does OAuth solve?
+
+Suppose you want to print photos stored in a photo-sharing service using a print service run by another company. Before OAuth, the only option was for the user to give the print service **the photo-sharing service's actual password**. <Spec id="rfc6749" sec="1" /> lists these problems with that approach:
+
+- The print service has to keep the password (usually in clear text).
+- The print service can do **everything the account can do**, not just read photos. You can't limit the time or the scope.
+- To cut off the print service alone, the user has to change the password, which breaks every other integration too.
+- If the print service is compromised, the password and all the data it protects leak.
+
+OAuth solves this by **issuing the client (the print service) a credential that is separate from the user's**. That credential is the access token. It is tied to a scope, a lifetime, and so on, and the authorization server issues it with the user's consent. The only party the user types a password into is the authorization server.
+
+In short, the essence of OAuth is **delegated authorization**. Think of it as lending an app part of the user's permissions, limited in time and scope.
+
+## The roles
+
+<Spec id="rfc6749" sec="1.1" /> defines four roles.
+
+| Role | Definition in the spec (summary) | Example |
+|---|---|---|
+| Resource Owner | An entity that can grant access to a protected resource. When it is a person, it is the end user | The owner of the photos |
+| Resource Server | The server that hosts the protected resources and accepts requests carrying an access token | The photo API |
+| Client | An app that accesses resources on behalf of the resource owner, with its authorization | The print service |
+| Authorization Server | The server that authenticates the resource owner, obtains authorization, and issues access tokens | The photo-sharing service's login and consent screens |
+
+A "client" can be a web app on a server, a mobile app, or JavaScript running in a browser. The name says nothing about how it is implemented (<Spec id="rfc6749" sec="1.1" />). The authorization server and the resource server can be the same server or different ones, and one authorization server can issue tokens for several resource servers.
+
+## The overall flow
+
+Here is the abstract flow from <Spec id="rfc6749" sec="1.2" /> as a diagram.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor RO as Resource owner<br/>(user)
+    participant C as Client<br/>(print service)
+    participant AS as Authorization server
+    participant RS as Resource server<br/>(photo API)
+
+    C->>AS: Ask for authorization (send the user to the authorization server)
+    AS->>RO: Login and consent screen
+    RO->>AS: Log in and "Allow"
+    AS-->>C: Authorization grant (e.g. authorization code)
+    C->>AS: Present the grant and request a token
+    AS-->>C: Access token
+    C->>RS: Call the API with the access token
+    RS-->>C: Protected resource (photos)
+```
+
+The spec says the client can also ask the resource owner for authorization directly, but it **prefers going through the authorization server as an intermediary** (<Spec id="rfc6749" sec="1.2" />). With an intermediary, the password never reaches the client.
+
+The key point is that there are two stages. First the client receives evidence that "the user allowed this" (the **authorization grant**), then it exchanges that for an **access token**. The resource server only ever sees the access token.
+
+## Grants: how to get a token
+
+A **grant** is a way for the client to get an access token. <Spec id="rfc6749" sec="1.3" /> defines four types (authorization code, implicit, resource owner password credentials, and client credentials) plus an extension mechanism for adding new ones. Later security findings have made a clear split between **grants that are fine to use and grants you must not use**.
+
+| Grant | When to use it | Status as of 2026 |
+|---|---|---|
+| **Authorization code + PKCE** | Calling an API on behalf of a user (web apps, SPAs, mobile apps, and so on) | **Recommended.** PKCE is required (MUST) for public clients and RECOMMENDED for confidential clients (<Spec id="rfc9700" sec="2.1.1" />) |
+| **Client credentials** | Server-to-server calls with no user involved | Only confidential clients can use it (MUST) (<Spec id="rfc6749" sec="4.4" />) |
+| **Device authorization grant** | Devices with no browser or poor text input, such as TVs and game consoles | OK to use (<Spec id="rfc8628" />). It does not replace the normal flow for native apps on devices that can run a browser, such as phones (<Spec id="rfc8252" />) (<Spec id="rfc8628" sec="1" />) |
+| **Refresh token** | Getting a new access token after the old one expires | OK to use (<Spec id="rfc6749" sec="6" />). For public clients, sender-constraining or rotation is required (MUST) (<Spec id="rfc9700" sec="2.2.2" />) |
+| Implicit | (Formerly used for SPAs) | **Should not be used** (SHOULD NOT, <Spec id="rfc9700" sec="2.1.2" />). Prohibited for browser-based apps (MUST NOT, <Spec id="rfc10017" sec="7.2" />) |
+| Resource owner password credentials (ROPC) | (The client receives the user's password) | **Prohibited** (MUST NOT, <Spec id="rfc9700" sec="2.4" />) |
+
+### Authorization code + PKCE
+
+You send the user's browser to the authorization server. After login and consent, the browser comes back carrying an "authorization code," and the client exchanges that code for tokens. **PKCE** makes a stolen code useless. You use this flow almost every time a user is involved. See [Authorization code flow + PKCE](../authorization-code-pkce/) for details.
+
+### Client credentials
+
+No user is involved. The client gets a token using only its own credentials (a client ID and secret, for example). It is meant for **service-to-service communication**, such as a nightly batch job calling a billing API. It can be used only for resources the client itself owns, or for resources agreed in advance on the authorization server side (<Spec id="rfc6749" sec="4.4" />). The response for this grant SHOULD NOT include a refresh token (<Spec id="rfc6749" sec="4.4.3" />), because the client can just run the same steps again when it needs a new token. For a Go implementation, see [Call an API with the client credentials grant in Go](../../../guides/client/client-credentials-go/).
+
+### Device authorization grant
+
+This is the flow where a TV app says, "Open `https://example.com/device` and enter the code `WDJB-MJHT`" (<Spec id="rfc8628" />). The user logs in and consents on another device, such as a phone, and the TV repeatedly asks the authorization server whether that has finished.
+
+<Aside type="caution" title="Device flows are attacked through the 'approve on another device' step">
+An attacker can start a flow themselves, send the code to a victim, and get the victim to approve it (<Spec id="rfc8628" sec="5.4" />). The threats and countermeasures for cross-device flows in general are collected in <Spec id="rfc10027" /> (the security BCP for cross-device flows, August 2026).
+</Aside>
+
+### Two grants you must not use
+
+- The **implicit grant** returns the access token directly in the URL (the fragment) of the authorization response. URLs leak easily through browser history, referrers, and redirect hijacking, and there is no standard way to bind a leaked token to the client (<Spec id="rfc9700" sec="2.1.2" />). <Spec id="rfc9700" /> says it SHOULD NOT be used unless token leakage vectors and token injection can be prevented, and tells you to use the authorization code flow instead. <Spec id="rfc10017" sec="7.2" />, for browser-based apps, goes further and prohibits it (MUST NOT).
+- The **resource owner password credentials (ROPC) grant** has the client receive the user's password directly and exchange it for a token. This is the very "hand over your password" problem OAuth set out to solve, and it is incompatible with multi-factor authentication and passkeys. <Spec id="rfc9700" sec="2.4" /> prohibits it (MUST NOT).
+
+## Endpoints
+
+<Spec id="rfc6749" sec="3" /> defines three endpoints.
+
+| Endpoint | Owner | Role | How it is called |
+|---|---|---|---|
+| Authorization endpoint | Authorization server | Authenticates the user, obtains consent, and issues an authorization grant | Browser redirect (GET must be supported, <Spec id="rfc6749" sec="3.1" />) |
+| Token endpoint | Authorization server | Exchanges an authorization grant or refresh token for an access token | POST directly from the client (MUST, <Spec id="rfc6749" sec="3.2" />) |
+| Redirection endpoint | **Client** | Receives the authorization server's response (such as the authorization code) through the browser | The authorization server redirects the browser to it (<Spec id="rfc6749" sec="3.1.2" />) |
+
+TLS is required for traffic to the authorization endpoint and the token endpoint (MUST, <Spec id="rfc6749" sec="3.1" /> and <Spec id="rfc6749" sec="3.2" />).
+
+Endpoints added by extension specs are also common.
+
+| Endpoint | Role | Spec |
+|---|---|---|
+| Authorization server metadata (`/.well-known/oauth-authorization-server`) | Publishes endpoint URLs and supported features | <Spec id="rfc8414" sec="3" /> |
+| Revocation endpoint | Invalidates tokens that are no longer needed | <Spec id="rfc7009" /> |
+| Introspection endpoint | Lets a resource server ask whether a token is valid and what it contains | <Spec id="rfc7662" /> |
+| Device authorization endpoint | Starts the device flow | <Spec id="rfc8628" sec="3.1" /> |
+| Protected resource metadata (`/.well-known/oauth-protected-resource`) | Lets a resource server publish, for example, which authorization servers' tokens it accepts | <Spec id="rfc9728" sec="3" /> |
+
+<Spec id="rfc9700" sec="2.6" /> says it is RECOMMENDED that authorization servers publish metadata and that clients use it to configure themselves. This reduces endpoint URL misconfiguration and makes it easier to enable new security features automatically.
+
+## Tokens
+
+OAuth involves several "tokens" with different natures.
+
+| Name | Who receives it | Who it is shown to | Typical lifetime |
+|---|---|---|---|
+| Authorization code | The client (via the browser) | Only the authorization server's token endpoint | Short-lived and single-use (a maximum of 10 minutes is RECOMMENDED, <Spec id="rfc6749" sec="4.1.2" />) |
+| Access token | The client | The resource server | Short |
+| Refresh token | The client | Only the authorization server (**never sent to the resource server**, <Spec id="rfc6749" sec="1.5" />) | Longer |
+
+An access token is a string that represents "which scope, and until when" the holder may access. **The client should treat it as an opaque value** (<Spec id="rfc6749" sec="1.4" />). Under the hood it may be an ID used to look up a record in the authorization server's database, or it may be a signed JWT. That choice is an agreement between the authorization server and the resource server.
+
+Whether to issue a refresh token is up to the authorization server (<Spec id="rfc6749" sec="1.5" />). Token handling is covered in [Access tokens and refresh tokens](../tokens/).
+
+## Scopes
+
+A **scope** is a string that says "what the holder may do." Scopes are listed separated by spaces, as in `photos.read photos.write`. They are case-sensitive, and the authorization server decides what the values mean (<Spec id="rfc6749" sec="3.3" />).
+
+- The client SHOULD request only the minimum scopes it needs (<Spec id="rfc6749" sec="10.3" />).
+- The authorization server MAY ignore some or all of the requested scopes. **If it issues a token with a scope different from the one requested, it MUST include `scope` in the response** (<Spec id="rfc6749" sec="3.3" />). Implement the client on the assumption that it may not get every scope it asked for.
+
+A scope usually describes "which operations." To say "for which API (resource server)," you can use the `resource` parameter (<Spec id="rfc8707" sec="2" />).
+
+## OAuth is not authentication
+
+You often see the phrase "log in with OAuth," but the OAuth 2.0 spec **does not define a way to convey user authentication to the client**. <Spec id="rfc6749" sec="10.16" /> states plainly that authenticating the resource owner to the client is outside the scope of the spec. The OpenID Connect spec likewise says that OAuth 2.0 by itself (without defining a profile) cannot provide information about the authentication of the end user (<Spec id="oidc-core" sec="1" anchor="Introduction" />).
+
+Let's look at what goes wrong through a concrete attack.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor A as Attacker
+    participant Evil as Attacker's app<br/>(posing as a harmless quiz app)
+    participant Good as Legitimate app<br/>(logs users in with an access token)
+    participant API as Photo-sharing service<br/>(authorization server + API)
+    actor V as Victim
+
+    V->>Evil: "Connect with the photo-sharing service" in the quiz app
+    Evil->>API: Authorization flow
+    API-->>Evil: Victim's access token
+    Note over A,Evil: The attacker obtains the victim's token
+    A->>Good: "Log in with this token"<br/>(passes the victim's token from the attacker's own device)
+    Good->>API: GET /me (checks the token is valid)
+    API-->>Good: 200 OK (victim's profile)
+    Note over Good: Wrongly concludes "the victim logged in"
+```
+
+An access token only says "**someone has permission to call this API**." It does not say "**this user just logged in to this app**." OAuth also has no mechanism for a client to check which client a token was issued to (<Spec id="rfc10017" sec="7.2.4" />). The legitimate app in the diagram can't tell that the token it received was issued for a different app (<Spec id="rfc6749" sec="10.16" />).
+
+If your goal is login (knowing who the user is), use **OpenID Connect**. It adds an "ID token" on top of OAuth 2.0. The ID token carries, with a signature, which authorization server issued it (`iss`), about whom (`sub`), and for which client (`aud`). The client verifies it and then logs the user in.
+
+| | OAuth 2.0 | OpenID Connect |
+|---|---|---|
+| Purpose | Get permission to call an API (authorization) | Learn who the user is (authentication) |
+| What the client receives | An access token (opaque to the client) | An ID token (a JWT the client verifies) plus an access token |
+| Who the token is for | The resource server (API) | The ID token is for the client itself |
+
+<LinkCard title="OpenID Connect overview" href="../../oidc/overview/" description="How login works on top of OAuth 2.0" />
+
+## A map of the specs as of 2026
+
+OAuth 2.0 is not one spec. It is a family: a core spec with extensions and best practices layered on top. These are the ones to know now.
+
+| Spec | Status | Content |
+|---|---|---|
+| <Spec id="rfc6749" /> | Proposed Standard (October 2012) | The OAuth 2.0 core: roles, grants, endpoints |
+| <Spec id="rfc6750" /> | Proposed Standard (October 2012) | How to use Bearer tokens (`Authorization: Bearer ...`) |
+| <Spec id="rfc9700" /> | **BCP 240** (January 2025) | Security best practices. Updates RFC 6749, 6750, and 6819. Requires PKCE, deprecates implicit and ROPC, and more |
+| <Spec id="rfc8252" /> | BCP 212 (October 2017) | Use in native apps (mobile and desktop) |
+| <Spec id="rfc10017" /> | BCP 212 (August 2026) | Use in browser-based apps (SPAs). Architectures such as BFF |
+| <Spec id="rfc10027" /> | BCP 247 (August 2026) | Security of cross-device flows such as the device flow |
+| <Spec id="oauth-2.1" /> | **Work in progress** (Internet-Draft; -17, dated October 31, 2026, is the latest) | The next version, which consolidates and reorganizes the above. Intended to replace RFC 6749 and 6750 |
+
+**OAuth 2.1 is not an RFC yet.** The -17 draft includes the authorization code flow built on PKCE, exact matching of redirect URIs, and removal of implicit and ROPC (<Spec id="oauth-2.1-17" sec="10" />). The content may still change. For now, base your implementation on **RFC 6749 + RFC 9700** (plus RFC 8252 or RFC 10017, depending on the type of app). Fortunately, the main changes in OAuth 2.1 closely match the recommendations in RFC 9700, so if you follow RFC 9700, moving to OAuth 2.1 should be easy. The differences are laid out in [Security BCP (RFC 9700) and OAuth 2.1](../security-bcp/).
+
+## Summary
+
+- OAuth 2.0 is a **delegated authorization** mechanism: lending an app part of the user's permissions, limited in scope and time. It starts from the idea of not handing over passwords.
+- There are four roles: resource owner, client, authorization server, and resource server.
+- When a user is involved, use **authorization code + PKCE**. For server-to-server, use **client credentials**. Do not use implicit or ROPC.
+- Access tokens are for the resource server, and refresh tokens are for the authorization server. The client does not interpret the contents of an access token.
+- **OAuth is not a login mechanism.** If you need to identify the user, use OpenID Connect.
+
+## Read next
+
+<CardGrid>
+	<LinkCard title="Authorization code flow + PKCE" href="../authorization-code-pkce/" description="The most important flow, explained one request at a time" />
+	<LinkCard title="Access tokens and refresh tokens" href="../tokens/" description="Using Bearer tokens, lifetimes, rotation, and revocation" />
+	<LinkCard title="Client types" href="../client-types/" description="Confidential and public clients, native apps, browser-based apps" />
+	<LinkCard title="Security BCP (RFC 9700) and OAuth 2.1" href="../security-bcp/" description="Major attacks and countermeasures, and what changes in OAuth 2.1" />
+</CardGrid>

@@ -1,0 +1,358 @@
+---
+title: Access tokens and refresh tokens
+description: How to send Bearer tokens and handle error responses, how to choose token lifetimes, refresh token rotation and reuse detection, revocation (RFC 7009), introspection (RFC 7662) versus JWTs, audience restriction, and sender-constrained tokens, with the spec behind each point.
+sidebar:
+  order: 3
+specs: [rfc6749, rfc6750, rfc9700, rfc7009, rfc7662, rfc8707, rfc9068, rfc9449, rfc8705, rfc10017, rfc9110, oauth-2.1-17]
+verified: 2026-12-04
+audience: both
+---
+
+import { Aside, Steps, LinkCard, CardGrid } from '@astrojs/starlight/components';
+import Spec from '../../../../../components/Spec.astro';
+import GoCode from '../../../../../components/GoCode.astro';
+
+When an OAuth flow finishes, the client is left holding an **access token** and, in some cases, a **refresh token**. In day-to-day implementation, how you send, store, renew, and discard these tokens causes more incidents than the flow itself.
+
+This article covers the specs that govern token handling (<Spec id="rfc6750" />, <Spec id="rfc6749" sec="6" />, <Spec id="rfc7009" />, and <Spec id="rfc7662" />) together with the recommendations in <Spec id="rfc9700" />.
+
+<Aside type="tip" title="What you will learn">
+- The right way to send an access token to an API, and why query parameters are prohibited
+- The error response (`WWW-Authenticate`) when an API rejects a token, and how the client should react
+- How to choose token lifetimes
+- How refresh token rotation and reuse detection work
+- When to use revocation, introspection, or JWT access tokens
+- What audience restriction and sender-constrained tokens (DPoP, mTLS) protect against
+</Aside>
+
+## What is a Bearer token?
+
+Most access tokens in use today are **Bearer tokens**. "Bearer" means the person who holds it, so a Bearer token is **a token that anyone who holds it can use**. Like a train ticket, whoever picks it up can use it (<Spec id="rfc6750" sec="1.2" />).
+
+That is why, for Bearer tokens, not leaking them is the premise of everything. <Spec id="rfc6750" sec="5.3" /> says client implementations MUST ensure that tokens do not leak to unintended parties, and calls this the most important security consideration for Bearer tokens. The countermeasures later in this article (short lifetimes, audience restriction, sender constraint) all exist to limit the damage when a token leaks anyway.
+
+## Sending an access token to an API
+
+### Send it in the Authorization header
+
+<Spec id="rfc6750" sec="2" /> defines three ways to send a token, but the one you should use is the `Authorization` header.
+
+```http
+GET /photos HTTP/1.1
+Host: api.example.com
+Authorization: Bearer mF_9.B5f-4.1JqM
+```
+
+| Method | Example | Status |
+|---|---|---|
+| **`Authorization` header** | `Authorization: Bearer <token>` | The client SHOULD use this. Resource servers MUST support it (<Spec id="rfc6750" sec="2.1" />) |
+| Form body | `access_token=<token>` (in a POST body) | SHOULD NOT be used except in browser environments that can't use the header (<Spec id="rfc6750" sec="2.2" />) |
+| URL query | `?access_token=<token>` | **Must not be used** (MUST NOT, <Spec id="rfc9700" sec="4.3.2" />) |
+
+You MUST NOT use more than one method in a single request (<Spec id="rfc6750" sec="2" />).
+
+### Why query parameters are a bad idea
+
+URLs are recorded in more places than you might think.
+
+- Access logs of web servers and load balancers
+- Browser history (sometimes synced to the cloud)
+- The `Referer` header when navigating to the next page
+- Proxies and monitoring tools
+
+Back in <Spec id="rfc6750" sec="2.3" />, this method was already a SHOULD NOT except when the token can't be sent in a header or body, because URLs are likely to end up in logs. <Spec id="rfc9700" sec="4.3.2" /> later made it a MUST NOT for clients to pass access tokens this way. The draft <Spec id="oauth-2.1-17" sec="5.1" /> removes the method altogether and says resource servers MUST ignore a token in a query parameter.
+
+Here is the resource-server code that extracts the token, from the learning implementation. It never looks at query parameters.
+
+<GoCode file="learn/oauth/bearer.go" region="bearer-extract" />
+
+`Bearer` is case-insensitive, because HTTP authentication scheme names are case-insensitive (<Spec id="rfc9110" sec="11.1" />).
+
+## When the API rejects a token
+
+### The WWW-Authenticate header
+
+For a request with no credentials, or with a token it can't allow access for, the resource server MUST return a `WWW-Authenticate` header (<Spec id="rfc6750" sec="3" />).
+
+```http
+HTTP/1.1 401 Unauthorized
+WWW-Authenticate: Bearer realm="example",
+                  error="invalid_token",
+                  error_description="The access token expired"
+```
+
+There are three error codes (<Spec id="rfc6750" sec="3.1" />).
+
+| Error code | Meaning | Status | What the client should do |
+|---|---|---|---|
+| `invalid_request` | Missing or duplicate parameters, token sent by more than one method, and so on | 400 (SHOULD) | An implementation bug. Fix it |
+| `invalid_token` | Expired, revoked, malformed, and so on | 401 (SHOULD) | MAY get a new token and retry |
+| `insufficient_scope` | The token doesn't have enough permissions | 403 (SHOULD) | The required scope MAY be given in the `scope` attribute. Get authorization again with the broader scope |
+
+If the request contained no authentication information at all, the response SHOULD NOT include an error code (<Spec id="rfc6750" sec="3.1" />). Just return `WWW-Authenticate: Bearer realm="example"`.
+
+<GoCode file="learn/oauth/bearer.go" region="challenge" />
+
+The tests in the learning implementation confirm that it builds the same header as the example in <Spec id="rfc6750" sec="3" />.
+
+<Aside type="caution" title="Don't put internal details in error_description">
+`error_description` is an explanation for developers, not for end users (<Spec id="rfc6750" sec="3" />). Attackers can read it too, so don't include things like the reason a signature check failed or an internal user ID.
+</Aside>
+
+## Token lifetimes
+
+The damage from a leaked token is determined by "how long it can be used × what it can be used for." <Spec id="rfc6750" sec="5.2" /> requires that token lifetimes always be limited (MUST), and <Spec id="rfc6750" sec="5.3" /> says that, especially for leak-prone environments such as browsers, you SHOULD issue short-lived tokens of one hour or less.
+
+| Token | How to think about its lifetime | Reference or example |
+|---|---|---|
+| Authorization code | A maximum of 10 minutes is RECOMMENDED. Single-use | <Spec id="rfc6749" sec="4.1.2" /> |
+| Access token | Short (minutes to one hour), so the damage from a leak ends quickly | <Spec id="rfc6750" sec="5.3" /> |
+| Refresh token | Longer, but SHOULD expire if unused for a set period | <Spec id="rfc9700" sec="4.14.2" /> |
+
+<Spec id="rfc10017" sec="6.3.2.3" /> gives a concrete example for browser-based apps: a 10-minute access token and an 8-hour refresh token.
+
+`expires_in` in the token response is only RECOMMENDED and may be omitted (<Spec id="rfc6749" sec="5.1" />). In that case, the authorization server SHOULD communicate the expiration some other way or document a default value. Build the client on the assumption that even a token with an unknown expiry may one day be rejected with `invalid_token`.
+
+## What is inside an access token, and how to validate it: introspection or JWT?
+
+OAuth 2.0 doesn't define the format of an access token. There are two main ways for a resource server to validate one.
+
+| | Reference token + introspection | Self-contained token (JWT) |
+|---|---|---|
+| What the token contains | A random ID. Only the authorization server knows what it means | A signed JWT with the expiry, scope, `aud`, and so on |
+| How it is validated | The resource server asks the authorization server (<Spec id="rfc7662" />) | The resource server validates the signature and claims itself (<Spec id="rfc9068" />) |
+| How revocation takes effect | Immediately (if you don't cache) | The token works until it expires. Compensate with a short lifetime |
+| Performance | A network call for every request (reduced by caching) | No network call |
+| Exposure of contents | The client can read nothing | Claims can be read from the client or from logs (unless encrypted) |
+
+### Introspection (RFC 7662)
+
+The resource server POSTs the token it received to the authorization server's introspection endpoint and gets back whether it is currently valid, plus related information.
+
+```http
+POST /introspect HTTP/1.1
+Host: as.example
+Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+Content-Type: application/x-www-form-urlencoded
+
+token=mF_9.B5f-4.1JqM&token_type_hint=access_token
+```
+
+```json
+{
+  "active": true,
+  "client_id": "l238j323ds-23ij4",
+  "scope": "read write dolphin",
+  "sub": "Z5O3upPC88QrAjx00dis",
+  "aud": "https://protected.example.net/resource",
+  "exp": 1419356238
+}
+```
+
+Points to keep in mind:
+
+- The only required member of the response is `active` (<Spec id="rfc7662" sec="2.2" />). **Check first that `active` is `true`**, and then compare `scope`, `aud`, and so on against your own requirements.
+- The response for an invalid token is just `{"active": false}`, and SHOULD NOT include a reason (<Spec id="rfc7662" sec="2.2" />).
+- To keep tokens from being found by brute force, the introspection endpoint MUST require some form of authorization from the caller, such as client authentication or a separately issued access token (<Spec id="rfc7662" sec="2.1" />). So the resource server itself usually holds credentials such as a client ID and secret.
+- The response MAY be cached, but revocation is not reflected while it is cached. You MUST NOT cache it beyond `exp` (<Spec id="rfc7662" sec="4" />).
+
+### JWT access tokens (RFC 9068)
+
+A signed JWT access token can be validated by the resource server without asking the authorization server. In exchange, **the resource server is responsible for validating the signature, `iss`, `aud`, `exp`, `typ`, and so on correctly**. The validation steps are covered in a separate article.
+
+<LinkCard title="JWT access tokens (RFC 9068)" href="../../jose/jwt-access-token/" description="The structure of JWT-format access tokens and how a resource server validates them" />
+
+<Aside type="note" title="Clients don't read the JWT">
+Even when an access token is a JWT, **the client should not decode it or depend on its contents**. An access token is meant for the resource server, and the principle is that the client treats it as an opaque value (<Spec id="rfc6749" sec="1.4" />). The format could change at any time, at the authorization server's convenience. If you want user information, use OpenID Connect's ID token or UserInfo endpoint.
+</Aside>
+
+## Audience restriction: which API is this token for?
+
+Consider an environment where one authorization server issues tokens for several APIs. If a token meant for API A is also accepted by API B, a token leaked from any single place works against every API.
+
+Even worse is **token phishing by a fake resource server** (<Spec id="rfc9700" sec="4.9.1" />). Take a client that calls standardized APIs, such as mail or calendar, at URLs the user configures. An attacker can get the user to register the attacker's server as that "API" and then use the tokens it receives against the real API.
+
+The countermeasure is **audience restriction**. <Spec id="rfc9700" sec="2.3" /> says:
+
+- Access tokens SHOULD be restricted to a specific resource server (or, if that is difficult, to a small set of resource servers).
+- On every request, the resource server checks that the token is meant for it, and **MUST reject the request if it is not**.
+- The `aud` claim of a JWT (<Spec id="rfc9068" />) MAY be used to express the restriction.
+
+What the client can do is tell the authorization server which API it wants a token for. The standard for that is the `resource` parameter (<Spec id="rfc8707" sec="2" />).
+
+```http
+POST /token HTTP/1.1
+Host: as.example
+Authorization: Basic czZCaGRSa3F0Mzpoc3FFelFsVW9IQUU5cHg0RlNyNHlJ
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=client_credentials
+&scope=invoices.read
+&resource=https%3A%2F%2Fapi.example.com%2F
+```
+
+The authorization server SHOULD restrict the token's audience to the API named in `resource` (<Spec id="rfc8707" sec="2" />). If the authorization server doesn't accept the value, it returns an `invalid_target` error.
+
+## Refresh tokens
+
+If you make access tokens short-lived, users may have to log in again and again. **Refresh tokens** avoid that. You send a refresh token only to the authorization server, and never to the resource server (<Spec id="rfc6749" sec="1.5" />).
+
+### How refreshing works
+
+```http
+POST /token HTTP/1.1
+Host: as.example
+Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=refresh_token&refresh_token=tGzv3JOkF0XG5Qx2TlKWIA
+```
+
+<GoCode file="learn/oauth/refresh.go" region="refresh" />
+
+The key points of <Spec id="rfc6749" sec="6" />:
+
+- If you specify `scope`, it MUST NOT include any scope not in the original authorization. If you omit it, you are treated as asking for the same scope as the original authorization.
+- A confidential client (one with a secret) MUST authenticate when refreshing too. The authorization server checks that the refresh token was issued to the authenticated client.
+- The authorization server MAY return a new refresh token. **If it does, the client MUST discard the old one and replace it with the new one.**
+
+<GoCode file="learn/oauth/refresh.go" region="keep-refresh-token" />
+
+If a refresh fails with `invalid_grant`, the refresh token is invalid (including already rotated), expired, revoked, or issued to a different client (<Spec id="rfc6749" sec="5.2" />). Retrying won't help, so have the user go through the authorization flow again.
+
+### Why refresh tokens are targeted
+
+A refresh token is a more valuable target than an access token. <Spec id="rfc9700" sec="4.14.1" /> points out that a refresh token represents "everything the client was authorized for" and isn't tied to any particular resource. If an attacker steals one, they can create access tokens over and over.
+
+A confidential client's refresh token needs client authentication to be used, so stealing the token alone isn't enough (<Spec id="rfc9700" sec="2.2.2" />). The problem is the **public client** (an SPA, mobile app, or other client that can't hold a secret). For a public client's refresh tokens, <Spec id="rfc9700" sec="2.2.2" /> requires one of the following (MUST):
+
+1. **Sender-constraining**: cryptographically bind the refresh token to the key of a specific client instance (DPoP or mTLS).
+2. **Rotation**: issue a new refresh token on every refresh and invalidate the old one.
+
+### How rotation and reuse detection work
+
+The key to rotation is that **the authorization server remembers which authorization an invalidated token belonged to** (<Spec id="rfc9700" sec="4.14.2" />).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Legitimate client
+    participant A as Attacker
+    participant AS as Authorization server
+
+    Note over C,A: The attacker steals RT1
+    A->>AS: refresh_token=RT1
+    AS-->>A: Access token + RT2 (RT1 is now used)
+    C->>AS: refresh_token=RT1 (the token it has)
+    Note over AS: The used RT1 was presented again<br/>→ a sign of leakage. It can't tell which party is the attacker
+    AS-->>C: invalid_grant
+    Note over AS: Revoke every token belonging to this authorization (RT2 too)
+    A->>AS: refresh_token=RT2
+    AS-->>A: invalid_grant
+```
+
+Either the attacker or the legitimate client will always end up presenting an already-used token. The authorization server can't tell which is the attacker, so it revokes the whole authorization to stop the attack. The cost is that the legitimate user has to log in again too.
+
+Here is the authorization-server side in the learning implementation.
+
+<GoCode file="learn/oauth/rotation.go" region="rotation-store" />
+
+<GoCode file="learn/oauth/rotation.go" region="rotate" />
+
+The scenario in the diagram above is turned directly into a test.
+
+<GoCode file="learn/oauth/tokens_test.go" region="reuse-test" />
+
+<Aside type="caution" title="The limits of rotation">
+- **It can't detect an attacker who keeps stealing the newest token.** If an attacker continuously extracts tokens with XSS and keeps the legitimate app from using old tokens (for example by deleting the app's tokens, or by waiting for the user to close the app), no reuse ever happens (<Spec id="rfc10017" sec="5.1.2" />).
+- **If a network error makes the client miss the new token, the legitimate client can't use it either.** The draft <Spec id="oauth-2.1-17" sec="4.3.3" /> says an authorization server that wants to avoid this failure can use sender-constraining.
+</Aside>
+
+<Aside type="tip" title="This site recommends: refresh one at a time">
+With an authorization server that rotates, if several threads or tabs refresh **at the same time with the same refresh token**, the second request may be treated as "reuse" and the whole authorization revoked. Have the client serialize refreshes (with a lock or single-flight) and make other work wait for the result.
+</Aside>
+
+### Expiry and automatic revocation
+
+<Spec id="rfc9700" sec="4.14.2" /> also says the following:
+
+- The authorization server MUST decide, based on risk assessment, whether to issue a refresh token to that client.
+- A refresh token MUST be bound to the scope and resource servers the resource owner consented to.
+- Refresh tokens that go unused for a set period SHOULD expire.
+- They MAY be revoked automatically when the password changes or the user logs out of the authorization server.
+
+For browser-based apps the rule is stricter: the authorization server MUST NOT extend the expiration on each rotation (<Spec id="rfc10017" sec="6.3.2.3" />). If a token was first issued with "8 hours," it ends 8 hours after the first issuance no matter how many times it is rotated. The `Lifetime` in the learning implementation follows this idea: a rotated token inherits the original expiry.
+
+## Token revocation (RFC 7009)
+
+When a user logs out or disconnects an app, the client throwing away its copy of the token isn't enough, because the token itself stays valid on the authorization server. You can invalidate it on the authorization server side too by calling the **revocation endpoint** of <Spec id="rfc7009" /> (<Spec id="rfc7009" sec="1" />).
+
+```http
+POST /revoke HTTP/1.1
+Host: as.example
+Content-Type: application/x-www-form-urlencoded
+Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+
+token=45ghiukldjahdnhzdauz&token_type_hint=refresh_token
+```
+
+<GoCode file="learn/oauth/revoke.go" region="revoke" />
+
+| Item | What the spec says | Reference |
+|---|---|---|
+| Coverage | Revoking refresh tokens is required (MUST); access tokens SHOULD be supported | <Spec id="rfc7009" sec="2" /> |
+| Endpoint | HTTPS is required. The client MUST check that the URL is HTTPS | <Spec id="rfc7009" sec="2" /> |
+| `token_type_hint` | Optional. If the hint doesn't find the token, the server searches all types | <Spec id="rfc7009" sec="2.1" /> |
+| Success response | 200. **Also 200 when you send an invalid token** | <Spec id="rfc7009" sec="2.2" /> |
+| 503 | Treat the token as still valid and retry after a while | <Spec id="rfc7009" sec="2.2.1" /> |
+| Cascade | Revoking a refresh token SHOULD also invalidate the access tokens of the same authorization (if the server supports access token revocation) | <Spec id="rfc7009" sec="2.1" /> |
+
+At logout, **prioritize revoking the refresh token over the access token**. Once the refresh token is revoked, no new access tokens can be made from it.
+
+<Aside type="note" title="A JWT access token may still work after revocation">
+If the resource server validates JWTs on its own, it has no way to learn about a revocation on the authorization server. <Spec id="rfc7009" sec="3" /> offers a practical answer to this problem: a design that makes access tokens short-lived and renews them with refresh tokens. For APIs that need immediate revocation, use introspection.
+</Aside>
+
+## Sender-constrained tokens: tokens that are useless when stolen
+
+All the countermeasures so far reduce the damage after a leak. **Sender-constrained tokens** go a step further: they bind the token to a specific client's key, so that **anyone without the key can't use it**. <Spec id="rfc9700" sec="2.2.1" /> says authorization servers and resource servers SHOULD use this mechanism.
+
+| Method | How it works | Good for |
+|---|---|---|
+| **DPoP** (<Spec id="rfc9449" />) | On every request, the client sends a "DPoP proof" (a JWT) signed with its own private key in the `DPoP` header. The token is bound to the matching public key (<Spec id="rfc9449" sec="3" />) | Can be done at the application layer alone, including for public clients such as SPAs and mobile apps |
+| **mTLS** (<Spec id="rfc8705" />) | Binds the thumbprint of the TLS client certificate to the token. The resource server compares it with the certificate of the TLS connection (<Spec id="rfc8705" sec="3" />) | Server-to-server communication. Client authentication can also be done with mTLS |
+
+With DPoP, a refresh token issued to a public client is also bound to the same key (<Spec id="rfc9449" sec="3" />). This is what the "sender-constraining" option in <Spec id="rfc9700" sec="2.2.2" /> refers to.
+
+<Aside type="caution" title="What sender constraint can't stop">
+If an attacker gets **both** the token and the key, sender constraint is meaningless (<Spec id="rfc9700" sec="4.10.1" />). When XSS occurs in a browser, even if the key is stored in a non-extractable form, the attacker can have DPoP proofs generated in the victim's environment and use them while the client is online. It also can't stop an attacker from starting a new authorization flow with their own key (<Spec id="rfc9449" sec="11.4" />, <Spec id="rfc10017" sec="5.1.3" />). The design of browser-based apps is covered in [Client types](../client-types/).
+</Aside>
+
+## Common mistakes
+
+- **Putting the access token in the URL query.** It leaks through logs, history, and referrers. Use the `Authorization` header.
+- **Not saving the new refresh token returned in a refresh response.** With an authorization server that rotates, presenting the old token again counts as reuse, and the whole authorization is revoked.
+- **Refreshing in parallel with the same refresh token.** It leads to revocation for the same reason. Serialize the refreshes.
+- **Sending a refresh token to the resource server, or writing it to logs.** The only place a refresh token goes is the authorization server.
+- **Retrying `invalid_grant` as if it were a temporary error.** The refresh token can no longer be used. Redo the authorization.
+- **A resource server that doesn't check `aud`.** It will accept tokens meant for other APIs.
+- **Using an introspection result without looking at `active`.** The response comes back with 200 even for an invalid token.
+- **Not revoking tokens at logout.** Even if the client discards its tokens, they stay valid on the authorization server.
+
+## Summary
+
+- A Bearer token can be used by whoever holds it. Send it only in the `Authorization: Bearer` header. Query parameters are prohibited.
+- When a token is rejected, look at `WWW-Authenticate`. For `invalid_token`, you MAY get a new token and retry.
+- Keep access tokens short-lived and restrict their audience (the `resource` parameter and checking `aud`).
+- Refresh tokens are the most valuable target. For public clients, rotation or sender-constraining is required (MUST). Always replace the old token with the new one that comes back.
+- At logout, revoke the refresh token at the revocation endpoint.
+- For stronger protection, use sender-constrained tokens with DPoP or mTLS.
+
+## Read next
+
+<CardGrid>
+	<LinkCard title="Call an API with the client credentials grant in Go" href="../../../guides/client/client-credentials-go/" description="Implement token caching, re-fetching, and error handling" />
+	<LinkCard title="Validate access tokens in your API" href="../../../guides/client/api-token-validation/" description="Implementing validation on the resource server side" />
+	<LinkCard title="Client types" href="../client-types/" description="Public and confidential clients, and the design of browser-based apps" />
+	<LinkCard title="Security BCP (RFC 9700) and OAuth 2.1" href="../security-bcp/" description="A list of major attacks and countermeasures" />
+</CardGrid>
