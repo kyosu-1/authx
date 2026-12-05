@@ -78,22 +78,76 @@ import GoCode from '../../../../components/GoCode.astro';
 
 - `learn/<領域>/`: 学習用の自作実装。標準ライブラリ中心で、仕様の手順をそのままコードにする。パッケージの doc comment に「本番で使わないこと」を書く。
 - `practice/<領域>/<例>/`: 定番ライブラリの正しい使い方。
-- 識別子は英語、コメントは日本語。コメントには根拠の節番号を書く（例: `// RFC 7636 §4.2`）。
+- 識別子は英語、コメントは日英併記（下の「Go コメントの日英併記」）。コメントには根拠の節番号を書く（例: `// RFC 7636 §4.2`）。
 - **テストを必ず書く。** 仕様に例（テストベクタ）が載っていれば必ずそれを使う。攻撃シナリオ（拒否されるべき入力）もテストする。
 - 外部ネットワークに依存するテストは書かない（`httptest` を使う）。
 - `gofmt` / `go vet` / `go test -race ./...` が通ること。
 
-## 6. 正しさの確認手順
+### Go コメントの日英併記（`// en:`）
+
+`learn/`・`practice/` の全 `.go` ファイル（と `practice/webauthn/passkey/static/` の JS）のコメントは日本語と英語を併記する。サイトは日本語ページでは英語行を、英語ページでは日本語行を表示時に取り除く（`site/src/lib/go-source.ts`）。
+
+- 行全体のコメント: 日本語の行（1 行以上）の直後に、同じ高さのインデントで英語を `// en: ` で始まる行として書く。日本語の行は変えない。連続する同じインデントの `//` 行（空の `//` を含む）を 1 ブロックとして扱う。
+
+  ```go
+  // 現在時刻が exp と同じかそれより後なら受け入れてはならない（RFC 7519 §4.1.4）
+  // en: Must not accept the token if the current time is at or after exp (RFC 7519 §4.1.4).
+  ```
+
+- doc comment（godoc）: 英語はブロックの最後の日本語行の後にまとめて書く。英語の段落の区切りは `// en:` だけの行（英語側では空の `//` になる）。箇条書きも `// en:  1. ...` のようにそのまま書く。
+- 行末のコメント: `コード // 日本語 // en: English` の形（` // en: ` の後ろは空にしない）。
+- `// #region` / `// #endregion` の行は翻訳しない。
+- `en:` の文に日本語や全角記号を入れない（`§` は可）。MUST / SHOULD / MAY など仕様の語は大文字のまま使う。
+- 文字列リテラル（テスト名、`t.Fatalf` のメッセージ、エラー文字列、画面の文言）の日本語は、ソース上で英語にする。テストデータとして日本語が意味を持つ箇所だけ、行に `//bilingual:ignore` を付けて除外できる。
+- 検査: リポジトリ直下で `node scripts/check-bilingual.mjs`（CI でも実行される）。併記の漏れ、日本語を含む `en:`、文字列リテラル内の日本語を報告する。検査スクリプト自体のテストは `node --test scripts/*.test.mjs`。
+
+## 6. 英語版
+
+英語版は日本語版の翻訳で、全ページがそろっている。日本語版が原文（source of truth）。
+
+### 置き場所
+
+- 日本語: `site/src/content/docs/<path>.mdx`。英語: `site/src/content/docs/en/<path>.mdx`（ファイル名と相対パスは同じ）。URL は `/authx/en/<path>/`。
+- 記事を追加・更新したら英語版も同じ変更で更新する。すぐ訳せないときは、Starlight の代替表示（日本語ページが英語ページ内で表示される）に任せて後で訳す。
+- 翻訳では内容を足したり削ったりしない。`<Spec>` の `id`・`sec`・`anchor`、`<GoCode>` の `file`・`region` は日本語版と同じにする。frontmatter は `title`・`description` だけを訳し、`specs`・`audience`・`verified`・`sidebar.order` は日本語版と同じ値にする。`description` は必須。
+
+### MDX の書き方（英語版）
+
+- import の相対パスは日本語版より `../` が 1 つ多い（`en/` の分）。例: `'../../../../../components/Spec.astro'`。Starlight の import は同じ。
+- 本文中の相対リンク（`../../protocols/...`）は日本語版と同じ文字列のままにする。`/en/` の中で解決される。`../` を足したり減らしたりすると日本語ページへ抜けるので、`check-links` が誤りとして報告する。
+- 見出しのアンカーは Starlight が見出し文から作るスラッグ（小文字、スペースは `-`、記号は除く）。日本語版の `#日本語の見出し` へのリンクは、英語版では訳した英語の見出しのスラッグに直す。ページ内の `#...` も同じ。
+- Mermaid の参加者名・メッセージも英訳する。構造と `autonumber` は変えない。
+
+### 仕様の強さの書き方（英語）
+
+仕様の語をそのまま大文字で使う。必須・しなければならない = MUST、してはならない = MUST NOT、推奨・すべき = SHOULD（仕様が RECOMMENDED と書いている箇所は RECOMMENDED）、すべきでない = SHOULD NOT、推奨しない = NOT RECOMMENDED、してもよい = MAY。日本語が「しなければならない（MUST）」と括弧で併記している場合は、英語では「MUST ...」と 1 回だけ書く。著者の意見（「このサイトでは〜をおすすめします」）は "This site recommends ..." のように書き、大文字の RECOMMENDED は使わない。仕様の引用・要約は、可能なら仕様の原文に当たって原文と矛盾しない表現にする。
+
+### 画面の文言
+
+コンポーネントの文言は Starlight の UI 翻訳（`site/src/content/i18n/{ja,en}.json`）に置き、`Astro.locals.t('authx.xxx')` で引く。コンポーネントに日本語を直接書かない。
+
+## 7. 正しさの確認手順
 
 記事を書いたら、公開前に次を行う。
 
 1. 記事中の `<Spec>` の節番号・アンカーが、主張の根拠になっている節を指しているか、仕様本文を開いて確認する。
 2. MUST / SHOULD / MAY の強さが仕様どおりか確認する。
 3. 仕様のステータス（RFC か策定中か、最新版はどれか）を確認する。下の「確認済みの事実」を参照し、変わっていれば更新する。
-4. `go test ./...` と `npm run build`（`site/` で実行）が通ることを確認する。
-5. frontmatter の `verified` を確認した日に更新する。
+4. 次をすべて実行して通ることを確認する（リポジトリ直下から）:
 
-## 7. 確認済みの事実（2026-12-04 時点、一次情報で確認）
+   ```sh
+   gofmt -l . ; go vet ./... && go test -race ./...
+   node scripts/check-bilingual.mjs     # Go コメントの日英併記
+   node --test scripts/*.test.mjs       # 併記検査のテスト
+   cd site && npm test                  # go-source.ts などのテスト
+   npm run verify                       # ビルド + リンク検証（日英とも）
+   ```
+
+   リンク検証（`site/scripts/check-links.mjs`）は、リンク切れとアンカー切れに加えて、英語ページ（`/authx/en/`）から日本語ページへのリンクと、日本語ページから英語ページへのリンクも誤りとして報告する。
+5. frontmatter の `verified` を確認した日に更新する。
+6. 記事を直したときは、日本語版と英語版の両方を直し、両方の `verified` を更新する（片方だけ直すと、もう一方が古い内容のまま残る）。
+
+## 8. 確認済みの事実（2026-12-04 時点、一次情報で確認）
 
 - **OAuth 2.1** は Internet-Draft のまま（draft-ietf-oauth-v2-1-17、2026-10-31）。RFC ではない。
 - **OAuth 2.0 for Browser-Based Applications** は **RFC 10017**（BCP 212、2026 年 8 月）。RFC 8252（Native Apps）と同じ BCP 212。

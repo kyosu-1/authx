@@ -39,6 +39,14 @@ function resolveFile(urlPath) {
 	return candidates.find((c) => fs.existsSync(c) && fs.statSync(c).isFile()) ?? null;
 }
 
+const enBase = base + 'en/';
+/** 言語越境の検査の対象外にするパス（アセット・生成物・拡張子付きファイル） */
+function isCrossLangExempt(pathname) {
+	if (pathname.startsWith(base + 'pagefind') || pathname.startsWith(base + '_astro')) return true;
+	const last = pathname.split('/').pop() ?? '';
+	return /\.[A-Za-z0-9]+$/.test(last) && !last.endsWith('.html');
+}
+
 let errors = 0;
 for (const file of files) {
 	const html = fs.readFileSync(file, 'utf8');
@@ -50,6 +58,22 @@ for (const file of files) {
 		if (/^(https?:|mailto:|data:|javascript:)/.test(href) && !href.startsWith('https://site.invalid')) continue;
 		const url = new URL(href, pageUrl);
 		if (url.host !== 'site.invalid') continue;
+		// 言語越境: 英語ページ（/authx/en/）は日本語ページへ、日本語ページは英語ページへリンクしない。
+		// 言語切り替えは <select><option> で描画され <a> ではないため、ここには現れない。
+		if (!isCrossLangExempt(url.pathname) && url.pathname.startsWith(base)) {
+			const fromEn = pageUrl.pathname.startsWith(enBase);
+			const toEn = url.pathname === base + 'en' || url.pathname.startsWith(enBase);
+			if (fromEn && !toEn && resolveFile(url.pathname)) {
+				console.error(`✗ ${relPath}: 英語ページから日本語ページへのリンクです: ${href}`);
+				errors++;
+				continue;
+			}
+			if (!fromEn && toEn) {
+				console.error(`✗ ${relPath}: 日本語ページから英語ページへのリンクです: ${href}`);
+				errors++;
+				continue;
+			}
+		}
 		const target = resolveFile(url.pathname);
 		if (!target) {
 			// 404 ページや Pagefind など、サイト外の生成物は除外
